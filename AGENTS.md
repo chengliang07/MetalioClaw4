@@ -71,3 +71,13 @@
 - Do not change the default boot network to 4G without hardware verification; it has
   caused reboot loops before. WiFi remains the default.
 - Device credentials (`device_token`, `api_base`) live in NVS, never in source.
+
+## 烧录方式（必须遵守，否则会抹掉 WiFi 密码）
+
+- 分区表里 > nvsfactory 在 0xA000（200K），nvs 紧随其后到 0x10E000。
+- **禁止用 merge_bin 生成的整包从 0x0 写入**：合并镜像会把空档填 0xFF，
+  正好覆盖 NVS 区域，导致每次烧录后都要重新配 WiFi、丢失所有设置。
+- 只改代码时只写 app 分区：
+  esptool --chip esp32p4 -p COM12 -b 460800 write_flash 0x400000 build/xiaozhi.bin
+- 改了模型/资源时再追加对应偏移，但**永远不要写 0x0 的整包**。
+- 只有分区表或 bootloader 变更时才写 0x2000 / 0x9000。
