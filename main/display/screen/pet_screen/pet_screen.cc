@@ -1418,6 +1418,7 @@ enum class MenuAction : uint8_t {
     Podcast,
     Checkin,
     Math,
+    Plan,
 };
 
 struct MenuEntry {
@@ -1431,7 +1432,7 @@ const MenuEntry kMenuEntries[] = {
     {"A:ic_pet_head_oral.spng", "口语丢", MenuAction::Oral},
     {"A:ic_pet_head_math.spng", "数学丢", MenuAction::Math},
     {"A:ic_pet_head_podcast.spng", "播客丢", MenuAction::Podcast},
-    {"A:ic_pet_head_plan.spng", "计划丢", MenuAction::None},
+    {"A:ic_pet_head_plan.spng", "计划丢", MenuAction::Plan},
     {"A:ic_pet_head_task.spng", "打卡丢", MenuAction::Checkin},
 };
 
@@ -1475,6 +1476,9 @@ void OnMenuEntryClicked(lv_event_t* event) {
             break;
         case MenuAction::Math:
             HomeScreen::RequestOpenModuleById("math");
+            break;
+        case MenuAction::Plan:
+            HomeScreen::RequestOpenModuleById("plan");
             break;
         default:
             break;  // 数学 / 计划 还没开发
