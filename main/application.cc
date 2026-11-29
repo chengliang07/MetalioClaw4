@@ -477,6 +477,9 @@ void Application::Start() {
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
+    // 开机就把唤醒词引擎准备好：模型约 2.9MB PSRAM + 内部 RAM，
+    // 放在开机阶段分配，避免播客等页面用完后内存碎片化导致初始化失败/界面卡死。
+    audio_service_.PrewarmWakeWordEngine();
     audio_service_.Start();
 
     AudioServiceCallbacks callbacks;

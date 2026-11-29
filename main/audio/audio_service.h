@@ -110,6 +110,11 @@ public:
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
+
+    // 开机时提前把唤醒词引擎初始化好（此时内存干净）。
+    // 若等到进页面/播客退出后再初始化，内部 RAM 已碎片化，会把最大连续块压到
+    // 30KB 左右，LVGL 分不出内存直接卡死。
+    void PrewarmWakeWordEngine();
     // 销毁唤醒词 AFE/引擎（回桌面用）。Enable(false) 只是软停，内部任务仍可能占 CPU。
     void ReleaseWakeWordEngine();
     bool IsWakeWordEngineReady() const { return wake_word_initialized_; }

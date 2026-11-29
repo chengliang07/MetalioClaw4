@@ -608,6 +608,34 @@ void AudioService::SetBargeInVad(bool enable, std::function<void()> on_detected,
     });
 }
 
+
+void AudioService::PrewarmWakeWordEngine() {
+    if (wake_word_ == nullptr || wake_word_initialized_ || wake_word_init_pending_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(wake_word_mutex_);
+    if (wake_word_initialized_ || wake_word_init_pending_) {
+        return;
+    }
+    wake_word_init_pending_ = true;
+    xTaskCreate(
+        [](void* arg) {
+            auto* self = static_cast<AudioService*>(arg);
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(self->wake_word_mutex_);
+                ok = self->wake_word_->Initialize(self->codec_, self->models_list_);
+                if (ok) {
+                    self->wake_word_initialized_ = true;
+                }
+            }
+            self->wake_word_init_pending_ = false;
+            ESP_LOGI("AudioService", "wake word prewarm done ok=%d", ok ? 1 : 0);
+            vTaskDelete(nullptr);
+        },
+        "ww_prewarm", 8192, this, 3, nullptr);
+}
+
 void AudioService::EnableWakeWordDetection(bool enable) {
     if (!wake_word_) {
         return;
