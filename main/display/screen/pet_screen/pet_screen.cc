@@ -967,6 +967,11 @@ void AnimSetScale(void* var, int32_t value) {
                                      LV_PART_MAIN);
 }
 
+void AnimSetScaleX(void* var, int32_t value) {
+    lv_obj_set_style_transform_scale_x(static_cast<lv_obj_t*>(var), value,
+                                       LV_PART_MAIN);
+}
+
 // 所有小动作结束后统一回位：位置、旋转、缩放、表情、呼吸。
 void FinishMotion(lv_anim_t* finished) {
     auto* pet = static_cast<lv_obj_t*>(lv_anim_get_user_data(finished));
@@ -1132,6 +1137,55 @@ void PlayStretch() {
     lv_anim_start(&anim);
 }
 
+// 低头弯腰：压扁一点 + 前倾，像鞠个躬。
+void PlayBow() {
+    lv_obj_t* body = s_ui.body;
+    if (body == nullptr || IsEggStage()) {
+        return;
+    }
+    lv_anim_delete(body, nullptr);
+    ResetBodyTransform();
+    lv_obj_set_style_transform_scale_y(body, s_body_scale_base * 80 / 100,
+                                       LV_PART_MAIN);
+
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, body);
+    lv_anim_set_user_data(&anim, body);
+    lv_anim_set_exec_cb(&anim, AnimSetRotation);
+    lv_anim_set_values(&anim, 0, 150);
+    lv_anim_set_duration(&anim, 280);
+    lv_anim_set_playback_duration(&anim, 380);
+    lv_anim_set_playback_delay(&anim, 320);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+    lv_anim_set_completed_cb(&anim, FinishMotion);
+    lv_anim_start(&anim);
+}
+
+// 左右转：横向压扁模拟转身，不整只翻过去。
+void PlayTurn() {
+    lv_obj_t* body = s_ui.body;
+    if (body == nullptr || IsEggStage()) {
+        return;
+    }
+    lv_anim_delete(body, nullptr);
+    ResetBodyTransform();
+
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, body);
+    lv_anim_set_user_data(&anim, body);
+    lv_anim_set_exec_cb(&anim, AnimSetScaleX);
+    lv_anim_set_values(&anim, s_body_scale_base,
+                       s_body_scale_base * 42 / 100);
+    lv_anim_set_duration(&anim, 260);
+    lv_anim_set_playback_duration(&anim, 300);
+    lv_anim_set_playback_delay(&anim, 120);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+    lv_anim_set_completed_cb(&anim, FinishMotion);
+    lv_anim_start(&anim);
+}
+
 // 随机互动：在舞台内左右走动、无聊时打盹、偶尔好奇/思考。
 void SleepNow() {
     s_has_transient = false;
@@ -1189,12 +1243,14 @@ void PlayRandomReaction() {
         PlayWave();          // 一只手平举
     } else if (roll < 70) {
         PlayHeadTilt();      // 歪头
-    } else if (roll < 80) {
+    } else if (roll < 78) {
+        PlayBow();           // 低头弯腰
+    } else if (roll < 86) {
         PlayStretch();       // 两只手平举伸懒腰
-    } else if (roll < 90) {
+    } else if (roll < 92) {
         ApplyTransientFace(PetMood::Heart, 1800);   // 爱心眼
         PlayPetRoll();
-    } else if (roll < 96) {
+    } else if (roll < 97) {
         ApplyTransientFace(PetMood::Happy, 1600);
         PlayPetRoll();
     } else {
@@ -1749,7 +1805,19 @@ lv_obj_t* PetScreen::Create(lv_obj_t* return_screen) {
     // 首次进入没有缓存时也先画猫头鹰，不要用蛋占位等接口。
     BuildHeader(screen);
     BuildContent(screen);
-    BuildPetArt(s_stage.empty() ? "chick" : s_stage.c_str());
+    // 进页面先给猫头鹰：只有服务端明确说还没孵化时才画蛋，
+    // 接口慢的那几秒不要拿蛋当加载占位。
+    const char* initial_stage = "chick";
+    if (s_has_state) {
+        if (!s_state.hatched) {
+            initial_stage = "egg";
+        } else if (!s_state.stage.empty()) {
+            initial_stage = s_state.stage.c_str();
+        }
+    } else if (!s_stage.empty() && s_stage != "egg") {
+        initial_stage = s_stage.c_str();
+    }
+    BuildPetArt(initial_stage);
     // 舞台是后建的，盖住了顶栏两个按钮的下沿，这里把它们提到最上层。
     if (s_ui.back_btn != nullptr) {
         lv_obj_move_foreground(s_ui.back_btn);
@@ -1829,4 +1897,45 @@ void PetScreen::ClearText() {
         return;
     }
     SetSubtitle("", 0);
+}
+
+void PetScreen::PlayMotionById(const char* motion) {
+    if (motion == nullptr) {
+        return;
+    }
+    auto* payload = new std::string(motion);
+    if (lv_async_call(
+            [](void* arg) {
+                std::unique_ptr<std::string> name(
+                    static_cast<std::string*>(arg));
+                if (name == nullptr ||
+                    !s_screen_active.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                const std::string& m = *name;
+                if (m == "stomp") {
+                    PlayStomp();
+                } else if (m == "bow") {
+                    PlayBow();
+                } else if (m == "turn") {
+                    PlayTurn();
+                } else if (m == "hop") {
+                    PlayPetRoll();
+                } else if (m == "wave") {
+                    PlayWave();
+                } else if (m == "stretch") {
+                    PlayStretch();
+                } else if (m == "sleep") {
+                    SleepNow();
+                } else if (m == "heart") {
+                    ApplyTransientFace(PetMood::Heart, 2200);
+                    PlayPetRoll();
+                } else if (m == "wink") {
+                    ApplyTransientFace(PetMood::Wink, 2000);
+                }
+                s_last_active_ms = lv_tick_get();
+            },
+            payload) != LV_RESULT_OK) {
+        delete payload;
+    }
 }

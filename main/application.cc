@@ -44,6 +44,7 @@ std::atomic<Application*> g_barge_in_app{nullptr};
 #ifdef HAVE_LVGL
 #include "ota_screen.h"
 #include "home_screen.h"
+#include "pet_screen/pet_screen.h"
 #include "chat_screen/chat_screen.h"
 #include "oral_screen/oral_screen.h"
 #endif
@@ -689,27 +690,9 @@ void Application::Start() {
                     display->SetChatMessage("user", message.c_str());
                 });
 #ifdef HAVE_LVGL
-                // 语音直达模块：从识别文本里找模块关键词，直接切页面，不等 LLM 调工具。
-                // 关键词按越具体越先匹配排序（例如"一丢播客"要先命中播客而不是一丢）。
+                // 语音直达：只有完整说出「打开 XXX」这类指令才切页面。
+                // 聊天里随便出现"游戏""相机"两个字不该把用户甩到别的应用。
                 std::string user_text(text->valuestring);
-                struct ModuleKeyword {
-                    const char* keyword;
-                    const char* module_id;
-                };
-                static const ModuleKeyword kModuleKeywords[] = {
-                    {"计算器", "calculator"}, {"算一下", "calculator"}, {"算数", "calculator"},
-                    {"2048", "2048"},         {"游戏", "2048"},
-                    {"相机", "camera"},       {"拍照", "camera"},       {"照相", "camera"},
-                    {"网络配置", "wifi"},     {"配网", "wifi"},         {"联网设置", "wifi"},
-                    {"存储卡", "sd"},         {"SD卡", "sd"},
-                    {"换主题", "theme"},      {"主题", "theme"},
-                    {"设置", "settings"},
-                    {"播客", "podcast"},      {"电台", "podcast"},      {"广播", "podcast"},
-                    {"口语", "oral"},         {"对话练习", "oral"},
-                    {"英语", "english"},      {"单词", "english"},
-                    {"宠物", "pet"},          {"陪陪我", "pet"},        {"一丢", "pet"},
-                };
-                // 否定句直接放过：说"不要打开播客""别进设置"不该跳转。
                 const bool negative =
                     user_text.find("不要") != std::string::npos ||
                     user_text.find("不用") != std::string::npos ||
@@ -717,26 +700,117 @@ void Application::Start() {
                     user_text.find("别") != std::string::npos ||
                     user_text.find("停止") != std::string::npos ||
                     user_text.find("关掉") != std::string::npos;
+
+                // 1) 宠物动作指令：只在宠物页前台时生效。
+                struct MotionKeyword {
+                    const char* keyword;
+                    const char* motion;
+                };
+                static const MotionKeyword kMotionKeywords[] = {
+                    {"跺跺脚", "stomp"}, {"跺脚", "stomp"}, {"跺个脚", "stomp"},
+                    {"弯个腰", "bow"},   {"弯腰", "bow"},  {"鞠躬", "bow"},
+                    {"转个圈", "turn"},  {"转一圈", "turn"}, {"转圈", "turn"},
+                    {"跳一下", "hop"},   {"跳一跳", "hop"},
+                    {"挥挥手", "wave"},  {"挥个手", "wave"},
+                    {"伸懒腰", "stretch"},
+                    {"睡一觉", "sleep"}, {"睡觉", "sleep"},
+                    {"爱心眼", "heart"}, {"星星眼", "heart"},
+                    {"眨个眼", "wink"},  {"眨眨眼", "wink"},
+                };
+                if (!negative && PetScreen::IsActive()) {
+                    for (const auto& item : kMotionKeywords) {
+                        if (user_text.find(item.keyword) != std::string::npos) {
+                            ESP_LOGI(TAG, "local intent: pet motion %s",
+                                     item.motion);
+                            const std::string motion(item.motion);
+                            Schedule([motion]() {
+                                PetScreen::PlayMotionById(motion.c_str());
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                // 2) 打开模块：动词 + 模块名，且模块名要紧跟动词。
+                struct ModuleKeyword {
+                    const char* keyword;
+                    const char* module_id;
+                };
+                static const ModuleKeyword kModuleKeywords[] = {
+                    {"计算器", "calculator"},
+                    {"2048", "2048"},         {"游戏", "2048"},
+                    {"相机", "camera"},       {"拍照", "camera"},      {"照相", "camera"},
+                    {"网络配置", "wifi"},     {"配网", "wifi"},        {"联网设置", "wifi"},
+                    {"存储卡", "sd"},         {"SD卡", "sd"},
+                    {"主题", "theme"},
+                    {"设置", "settings"},
+                    {"一丢播客", "podcast"},  {"播客", "podcast"},     {"电台", "podcast"}, {"广播", "podcast"},
+                    {"一丢口语", "oral"},     {"口语", "oral"},        {"对话练习", "oral"},
+                    {"一丢英语", "english"},  {"英语", "english"},     {"单词", "english"},
+                    {"一丢宠物", "pet"},      {"宠物", "pet"},         {"陪陪我", "pet"},
+                };
+                static const char* kOpenVerbs[] = {
+                    "帮我打开", "打开", "进入", "启动", "切到", "切换到"};
+                static const char* kFillers[] = {"一下", "一个", "个", "下", "那个",
+                                                 "这个"};
                 const char* target_module = nullptr;
                 if (!negative) {
-                    for (const auto& item : kModuleKeywords) {
-                        if (user_text.find(item.keyword) != std::string::npos) {
-                            target_module = item.module_id;
+                    for (const char* verb : kOpenVerbs) {
+                        const size_t verb_pos = user_text.find(verb);
+                        if (verb_pos == std::string::npos) {
+                            continue;
+                        }
+                        std::string rest =
+                            user_text.substr(verb_pos + std::strlen(verb));
+                        bool changed = true;
+                        while (changed) {
+                            changed = false;
+                            while (!rest.empty() &&
+                                   (rest.front() == ' ' || rest.front() == '，' ||
+                                    rest.front() == '、' || rest.front() == '“')) {
+                                rest.erase(rest.begin());
+                                changed = true;
+                            }
+                            for (const char* filler : kFillers) {
+                                if (rest.rfind(filler, 0) == 0) {
+                                    rest.erase(0, std::strlen(filler));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        const char* best = nullptr;
+                        size_t best_len = 0;
+                        for (const auto& item : kModuleKeywords) {
+                            const size_t len = std::strlen(item.keyword);
+                            if (len > best_len && rest.rfind(item.keyword, 0) == 0) {
+                                best = item.module_id;
+                                best_len = len;
+                            }
+                        }
+                        if (best != nullptr) {
+                            target_module = best;
                             break;
                         }
                     }
                 }
                 if (target_module != nullptr) {
                     const std::string module_id(target_module);
-                    Schedule([this, module_id]() {
-                        ESP_LOGI(TAG, "local intent: open %s", module_id.c_str());
-                        if (device_state_ == kDeviceStateSpeaking) {
-                            AbortSpeaking(kAbortReasonNone);
-                        } else if (protocol_ && protocol_->IsAudioChannelOpened()) {
-                            protocol_->SendStopListening();
-                        }
-                        HomeScreen::RequestOpenModuleById(module_id.c_str());
-                    });
+                    if (module_id == "pet" && PetScreen::IsActive()) {
+                        ESP_LOGI(TAG, "local intent: already on pet");
+                    } else {
+                        Schedule([this, module_id]() {
+                            ESP_LOGI(TAG, "local intent: open %s",
+                                     module_id.c_str());
+                            if (device_state_ == kDeviceStateSpeaking) {
+                                AbortSpeaking(kAbortReasonNone);
+                            } else if (protocol_ &&
+                                       protocol_->IsAudioChannelOpened()) {
+                                protocol_->SendStopListening();
+                            }
+                            HomeScreen::RequestOpenModuleById(
+                                module_id.c_str());
+                        });
+                    }
                 }
 #endif
             }
