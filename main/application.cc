@@ -602,6 +602,8 @@ void Application::Start() {
         Schedule([this]() {
             if (device_state_ != kDeviceStateListening &&
                 device_state_ != kDeviceStateSpeaking) {
+                // 会话结束、服务器关通道：顺手给下一次唤醒预热。
+                PrewarmAudioChannel();
                 return;
             }
             auto display = Board::GetInstance().GetDisplay();
@@ -609,6 +611,7 @@ void Application::Start() {
             abort_suppress_until_us_ = 0;
             aborted_ = false;
             SetDeviceState(kDeviceStateIdle);
+            PrewarmAudioChannel();
         });
     });
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
@@ -1485,6 +1488,7 @@ void Application::ScheduleVoiceUiStartRetry(uint32_t epoch) {
 bool Application::TryEnableWakeWordForVoiceUi() {
     if (audio_service_.IsWakeWordEngineReady()) {
         audio_service_.EnableWakeWordDetection(true);
+        PrewarmAudioChannel();
         return audio_service_.IsWakeWordEngineReady();
     }
 
@@ -1505,7 +1509,35 @@ bool Application::TryEnableWakeWordForVoiceUi() {
         ESP_LOGW(TAG, "Wake word init failed, will retry");
         return false;
     }
+    PrewarmAudioChannel();
     return true;
+}
+
+// 待机时提前把 WebSocket 通道握好，唤醒词命中后直接开始传音频，
+// 省掉 3~5 秒的 DNS + TCP + TLS 握手。
+void Application::PrewarmAudioChannel() {
+    if (!voice_ui_active_ || protocol_ == nullptr ||
+        protocol_->IsAudioChannelOpened()) {
+        return;
+    }
+    // 失败重试要限速，避免服务器一直拒绝时形成重连风暴。
+    static int64_t last_attempt_us = 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (last_attempt_us != 0 && now_us - last_attempt_us < 5000000) {
+        return;
+    }
+    last_attempt_us = now_us;
+    Schedule([this]() {
+        if (!voice_ui_active_ || protocol_ == nullptr ||
+            protocol_->IsAudioChannelOpened() ||
+            device_state_ != kDeviceStateIdle) {
+            return;
+        }
+        ESP_LOGI(TAG, "prewarm: opening audio channel");
+        if (!protocol_->OpenAudioChannel()) {
+            ESP_LOGW(TAG, "prewarm: open failed");
+        }
+    });
 }
 
 void Application::SetVoiceUiDesired(bool desired) {
