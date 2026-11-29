@@ -752,6 +752,7 @@ void Application::Start() {
                     {"一丢英语", "english"},  {"英语", "english"},     {"单词", "english"},
                     {"一丢宠物", "pet"},      {"宠物", "pet"},         {"陪陪我", "pet"},
                     {"打卡丢", "checkin"},   {"打卡", "checkin"},
+                    {"数学丢", "math"},      {"数学", "math"},
                 };
                 static const char* kOpenVerbs[] = {
                     "帮我打开", "打开", "进入", "启动", "切到", "切换到"};

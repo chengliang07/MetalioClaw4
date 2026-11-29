@@ -72,6 +72,8 @@ set(SOURCES "audio/audio_codec.cc"
             "display/screen/magnet_screen/magnet_screen.cc"
             "display/screen/sd_card_screen/sd_card_screen.cc"
             "display/screen/checkin_screen/checkin_client.cc"
+            "display/screen/math_screen/math_client.cc"
+            "display/screen/math_screen/math_screen.cc"
             "display/screen/checkin_screen/checkin_screen.cc"
             "display/screen/pin_test_screen/pin_test_screen.cc"
             "display/screen/test_screen/test_screen.cc"
@@ -129,7 +131,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "i18n" "display" "display/font" "display/lvgl_display" "display/lvgl_display/jpg" "display/screen" "display/screen/boot_screen" "display/screen/ota_screen" "display/screen/home_screen" "display/screen/game_2048_screen" "display/screen/calculator_screen" "display/screen/calendar_screen" "display/screen/music_screen" "display/screen/radio_screen" "display/screen/podcast_screen" "display/screen/english_screen" "display/screen/pet_screen" "display/screen/oral_screen" "display/screen/recording_screen" "display/screen/weather_screen" "display/screen/gps_screen" "display/screen/camera_screen" "display/screen/vibrate_screen" "display/screen/backlight_screen" "display/screen/settings_screen" "display/screen/call_screen" "display/screen/bluetooth_screen" "display/screen/chat_screen" "display/screen/network_screen" "display/screen/digital_people_screen" "display/screen/level_screen" "display/screen/magnet_screen" "display/screen/sd_card_screen" "display/screen/checkin_screen" "display/screen/pin_test_screen" "display/screen/test_screen" "display/screen/openclaw_screen" "display/screen/ai_image_gen_screen" "display/screen/translate_screen" "display/screen/secondary_screen" "display/screen/theme_screen" "display/screen/info_screen" "display/screen/standby_screen" "usb_extend_screen" "usb_extend_screen/include" "usb_extend_screen/tusb" "audio" "protocols")
+set(INCLUDE_DIRS "." "i18n" "display" "display/font" "display/lvgl_display" "display/lvgl_display/jpg" "display/screen" "display/screen/boot_screen" "display/screen/ota_screen" "display/screen/home_screen" "display/screen/game_2048_screen" "display/screen/calculator_screen" "display/screen/calendar_screen" "display/screen/music_screen" "display/screen/radio_screen" "display/screen/podcast_screen" "display/screen/english_screen" "display/screen/pet_screen" "display/screen/oral_screen" "display/screen/recording_screen" "display/screen/weather_screen" "display/screen/gps_screen" "display/screen/camera_screen" "display/screen/vibrate_screen" "display/screen/backlight_screen" "display/screen/settings_screen" "display/screen/call_screen" "display/screen/bluetooth_screen" "display/screen/chat_screen" "display/screen/network_screen" "display/screen/digital_people_screen" "display/screen/level_screen" "display/screen/magnet_screen" "display/screen/sd_card_screen" "display/screen/checkin_screen" "display/screen/math_screen" "display/screen/pin_test_screen" "display/screen/test_screen" "display/screen/openclaw_screen" "display/screen/ai_image_gen_screen" "display/screen/translate_screen" "display/screen/secondary_screen" "display/screen/theme_screen" "display/screen/info_screen" "display/screen/standby_screen" "usb_extend_screen" "usb_extend_screen/include" "usb_extend_screen/tusb" "audio" "protocols")
 
 # Add board common files
 file(GLOB BOARD_COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/boards/common/*.cc)

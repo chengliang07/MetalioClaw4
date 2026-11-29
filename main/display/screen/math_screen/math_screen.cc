@@ -1,0 +1,969 @@
+#include "math_screen.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "application.h"
+#include "audio_service.h"
+#include "board.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "home_screen/home_screen.h"
+#include "i18n.h"
+#include "math_client.h"
+#include "math_types.h"
+
+LV_FONT_DECLARE(font_puhui_20_4);
+LV_FONT_DECLARE(font_puhui_30_4);
+
+namespace {
+
+constexpr const char* TAG = "MathScreen";
+
+constexpr int32_t kPanelSize = 720;
+constexpr int kSampleRate = 16000;
+constexpr int kSamplesPerFrame = kSampleRate * 60 / 1000;
+constexpr int kBytesPerSample = 2;
+constexpr int kMaxRecordSeconds = 90;
+constexpr size_t kMaxRecordBytes =
+    static_cast<size_t>(kSampleRate) * kBytesPerSample * kMaxRecordSeconds;
+constexpr int kMinRecordMs = 800;
+constexpr int kMaxAttempts = 3;
+constexpr int kGradingPollMs = 2000;
+constexpr int kGradingTimeoutMs = 90000;
+
+constexpr uint32_t kColorBg = 0x0B1020;
+constexpr uint32_t kColorCard = 0x16203A;
+constexpr uint32_t kColorText = 0xF8FAFC;
+constexpr uint32_t kColorSubtle = 0x94A3B8;
+constexpr uint32_t kColorAccent = 0x60A5FA;
+constexpr uint32_t kColorRecord = 0xDC2626;
+constexpr uint32_t kColorDone = 0x34D399;
+
+enum class Phase : uint8_t {
+    List,
+    Detail,
+    Recording,
+    Preview,
+    Grading,
+    Done,
+};
+
+struct Ui {
+    lv_obj_t* screen = nullptr;
+    lv_obj_t* list_page = nullptr;
+    lv_obj_t* list = nullptr;
+    lv_obj_t* list_status = nullptr;
+    lv_obj_t* detail_page = nullptr;
+    lv_obj_t* detail_title = nullptr;
+    lv_obj_t* problem = nullptr;
+    lv_obj_t* feedback = nullptr;
+    lv_obj_t* attempts = nullptr;
+    lv_obj_t* status = nullptr;
+    lv_obj_t* record_btn = nullptr;
+    lv_obj_t* cancel_btn = nullptr;
+    lv_obj_t* upload_btn = nullptr;
+};
+
+Ui s_ui;
+lv_obj_t* s_return_screen = nullptr;
+std::vector<MathTask> s_tasks;
+size_t s_current = 0;
+Phase s_phase = Phase::List;
+std::string s_wav;
+std::atomic<bool> s_active{false};
+std::atomic<bool> s_stop_recording{false};
+std::atomic<uint32_t> s_session{0};
+std::atomic<bool> s_fetch_busy{false};
+std::atomic<bool> s_upload_busy{false};
+
+void BuildList();
+void ShowDetail(size_t index);
+void ShowList();
+void RefreshDetailText();
+void ApplyPhase(Phase phase);
+void StartFetch();
+void StartRecording();
+void StopRecording();
+void StartUpload();
+void CancelPreview();
+void OnTaskClicked(lv_event_t* event);
+
+void SetListStatus(const char* text) {
+    if (s_ui.list_status != nullptr) {
+        lv_label_set_text(s_ui.list_status, text != nullptr ? text : "");
+    }
+}
+
+void SetStatus(const char* text) {
+    if (s_ui.status != nullptr) {
+        lv_label_set_text(s_ui.status, text != nullptr ? text : "");
+    }
+}
+
+lv_obj_t* MakeButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
+                     int32_t h, const char* text, uint32_t color,
+                     lv_event_cb_t cb) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_radius(btn, 20, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0xFFFFFF),
+                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_20, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN);
+    screen_swipe_back_ignore(btn, true);
+    if (cb != nullptr) {
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, nullptr);
+    }
+    lv_obj_t* label = lv_label_create(btn);
+    lv_label_set_text(label, text != nullptr ? text : "");
+    lv_obj_set_style_text_font(label, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_center(label);
+    return btn;
+}
+
+void SetButtonLabel(lv_obj_t* btn, const char* text) {
+    if (btn == nullptr) {
+        return;
+    }
+    lv_obj_t* label = lv_obj_get_child(btn, 0);
+    if (label != nullptr) {
+        lv_label_set_text(label, text);
+    }
+}
+
+void SetButtonHidden(lv_obj_t* btn, bool hidden) {
+    if (btn == nullptr) {
+        return;
+    }
+    if (hidden) {
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void SetButtonColor(lv_obj_t* btn, uint32_t color) {
+    if (btn == nullptr) {
+        return;
+    }
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), LV_PART_MAIN);
+}
+
+void ApplyPhase(Phase phase) {
+    s_phase = phase;
+    switch (phase) {
+        case Phase::Recording:
+            SetButtonHidden(s_ui.record_btn, false);
+            lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
+            SetButtonColor(s_ui.record_btn, kColorRecord);
+            SetButtonLabel(s_ui.record_btn, I18n::T("停止"));
+            SetButtonHidden(s_ui.cancel_btn, true);
+            SetButtonHidden(s_ui.upload_btn, true);
+            break;
+        case Phase::Preview:
+            SetButtonHidden(s_ui.record_btn, true);
+            SetButtonHidden(s_ui.cancel_btn, false);
+            SetButtonHidden(s_ui.upload_btn, false);
+            break;
+        case Phase::Grading:
+            SetButtonHidden(s_ui.record_btn, false);
+            lv_obj_add_state(s_ui.record_btn, LV_STATE_DISABLED);
+            SetButtonColor(s_ui.record_btn, 0x475569);
+            SetButtonLabel(s_ui.record_btn, I18n::T("批改中…"));
+            SetButtonHidden(s_ui.cancel_btn, true);
+            SetButtonHidden(s_ui.upload_btn, true);
+            break;
+        case Phase::Done: {
+            if (s_current >= s_tasks.size()) {
+                break;
+            }
+            const MathTask& task = s_tasks[s_current];
+            lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
+            SetButtonHidden(s_ui.cancel_btn, true);
+            SetButtonHidden(s_ui.upload_btn, true);
+            if (task.attempts >= kMaxAttempts) {
+                SetButtonHidden(s_ui.record_btn, true);
+            } else {
+                SetButtonHidden(s_ui.record_btn, false);
+                SetButtonColor(s_ui.record_btn, kColorAccent);
+                SetButtonLabel(s_ui.record_btn, I18n::T("再讲一次"));
+            }
+            break;
+        }
+        case Phase::Detail:
+        case Phase::List:
+        default:
+            lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
+            SetButtonHidden(s_ui.cancel_btn, true);
+            SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.record_btn, false);
+            SetButtonColor(s_ui.record_btn, kColorRecord);
+            SetButtonLabel(s_ui.record_btn, I18n::T("开始讲题"));
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 列表
+// ---------------------------------------------------------------------------
+void BuildList() {
+    if (s_ui.list == nullptr) {
+        return;
+    }
+    lv_obj_clean(s_ui.list);
+
+    if (s_tasks.empty()) {
+        lv_obj_t* empty = lv_label_create(s_ui.list);
+        lv_label_set_text(empty, I18n::T("今天还没有数学讲题任务"));
+        lv_obj_set_style_text_font(empty, &font_puhui_30_4, LV_PART_MAIN);
+        lv_obj_set_style_text_color(empty, lv_color_hex(kColorSubtle),
+                                    LV_PART_MAIN);
+        lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 60);
+        return;
+    }
+
+    for (size_t i = 0; i < s_tasks.size(); ++i) {
+        const MathTask& task = s_tasks[i];
+        lv_obj_t* card = lv_button_create(s_ui.list);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, 648, 104);
+        lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF),
+                                  LV_PART_MAIN | LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(card, LV_OPA_20,
+                                LV_PART_MAIN | LV_STATE_PRESSED);
+        lv_obj_set_style_radius(card, 20, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(0x233252),
+                                      LV_PART_MAIN);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(card, OnTaskClicked, LV_EVENT_CLICKED,
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+
+        lv_obj_t* title = lv_label_create(card);
+        lv_label_set_text(title, task.title.c_str());
+        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(title, 24, 22);
+        lv_obj_set_size(title, 560, 30);
+        lv_obj_set_style_text_font(title, &font_puhui_20_4, LV_PART_MAIN);
+        lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
+                                    LV_PART_MAIN);
+        lv_obj_remove_flag(title, LV_OBJ_FLAG_CLICKABLE);
+
+        char meta[96];
+        const char* date_text =
+            task.date.empty() ? I18n::T("今天") : task.date.c_str();
+        const char* state_text =
+            task.status == "done" ? I18n::T("已批改") : I18n::T("待讲题");
+        std::snprintf(meta, sizeof(meta), "%s · %s · %d/%d", date_text,
+                      state_text, task.attempts, kMaxAttempts);
+        lv_obj_t* meta_label = lv_label_create(card);
+        lv_label_set_text(meta_label, meta);
+        lv_obj_set_pos(meta_label, 24, 62);
+        lv_obj_set_style_text_font(meta_label, &font_puhui_20_4,
+                                   LV_PART_MAIN);
+        lv_obj_set_style_text_color(
+            meta_label,
+            lv_color_hex(task.status == "done" ? kColorDone : kColorSubtle),
+            LV_PART_MAIN);
+        lv_obj_remove_flag(meta_label, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+
+void RefreshDetailText() {
+    if (s_current >= s_tasks.size()) {
+        return;
+    }
+    const MathTask& task = s_tasks[s_current];
+    if (s_ui.detail_title != nullptr) {
+        lv_label_set_text(s_ui.detail_title, task.title.c_str());
+    }
+    if (s_ui.problem != nullptr) {
+        lv_label_set_text(s_ui.problem,
+                          task.problem.empty() ? I18n::T("（题目内容为空）")
+                                               : task.problem.c_str());
+    }
+    if (s_ui.feedback != nullptr) {
+        if (task.feedback.empty()) {
+            lv_label_set_text(s_ui.feedback,
+                              I18n::T("讲完上传后，这里会出现老师的批改反馈"));
+            lv_obj_set_style_text_color(s_ui.feedback,
+                                        lv_color_hex(kColorSubtle),
+                                        LV_PART_MAIN);
+        } else {
+            lv_label_set_text(s_ui.feedback, task.feedback.c_str());
+            lv_obj_set_style_text_color(s_ui.feedback,
+                                        lv_color_hex(kColorText),
+                                        LV_PART_MAIN);
+        }
+    }
+    if (s_ui.attempts != nullptr) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s %d/%d", I18n::T("已讲次数"),
+                      task.attempts, kMaxAttempts);
+        lv_label_set_text(s_ui.attempts, buf);
+    }
+}
+
+void ShowDetail(size_t index) {
+    if (index >= s_tasks.size()) {
+        return;
+    }
+    s_current = index;
+    s_wav.clear();
+    RefreshDetailText();
+    if (s_tasks[index].attempts >= kMaxAttempts) {
+        SetStatus(I18n::T("这道题已经讲满 3 次"));
+    } else {
+        SetStatus(I18n::T("点「开始讲题」，把思路讲清楚"));
+    }
+    ApplyPhase(Phase::Detail);
+    if (s_ui.list_page != nullptr) {
+        lv_obj_add_flag(s_ui.list_page, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ui.detail_page != nullptr) {
+        lv_obj_remove_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ShowList() {
+    s_wav.clear();
+    s_phase = Phase::List;
+    if (s_ui.detail_page != nullptr) {
+        lv_obj_add_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ui.list_page != nullptr) {
+        lv_obj_remove_flag(s_ui.list_page, LV_OBJ_FLAG_HIDDEN);
+    }
+    BuildList();
+}
+
+// ---------------------------------------------------------------------------
+// 拉任务列表
+// ---------------------------------------------------------------------------
+struct FetchResult {
+    uint32_t session = 0;
+    bool ok = false;
+    std::string error;
+    std::vector<MathTask> tasks;
+};
+
+void PostFetch(FetchResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<FetchResult> resolved(
+                    static_cast<FetchResult*>(data));
+                if (resolved->session !=
+                    s_session.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                s_fetch_busy.store(false, std::memory_order_release);
+                if (!resolved->ok) {
+                    SetListStatus(resolved->error.c_str());
+                    return;
+                }
+                s_tasks = std::move(resolved->tasks);
+                BuildList();
+                SetListStatus(s_tasks.empty()
+                                  ? I18n::T("今天还没有数学讲题任务")
+                                  : "");
+            },
+            result) != LV_RESULT_OK) {
+        s_fetch_busy.store(false, std::memory_order_release);
+        delete result;
+    }
+}
+
+void StartFetch() {
+    if (s_fetch_busy.exchange(true)) {
+        return;
+    }
+    SetListStatus(I18n::T("加载讲题任务..."));
+    auto* context = new FetchResult{};
+    context->session = s_session.load(std::memory_order_relaxed);
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<FetchResult*>(arg);
+                result->ok = MathClient::Fetch(MathClient::Today(),
+                                               result->tasks, result->error);
+                PostFetch(result);
+                vTaskDelete(nullptr);
+            },
+            "math_fetch", 8192, context, 4, nullptr) != pdPASS) {
+        s_fetch_busy.store(false, std::memory_order_release);
+        delete context;
+        SetListStatus(I18n::T("讲题请求启动失败"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 录音
+// ---------------------------------------------------------------------------
+struct RecordResult {
+    uint32_t session = 0;
+    bool ok = false;
+    std::string error;
+    std::string wav;
+    int duration_ms = 0;
+};
+
+void FillWavHeader(uint8_t* hdr, uint32_t data_bytes) {
+    const uint32_t sample_rate = kSampleRate;
+    const uint16_t channels = 1;
+    const uint16_t bits = 16;
+    const uint32_t byte_rate = sample_rate * channels * bits / 8;
+    const uint16_t block_align = channels * bits / 8;
+    const uint32_t riff_size = 36 + data_bytes;
+    auto put32 = [](uint8_t* p, uint32_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+        p[2] = (v >> 16) & 0xFF;
+        p[3] = (v >> 24) & 0xFF;
+    };
+    auto put16 = [](uint8_t* p, uint16_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+    };
+    std::memcpy(hdr, "RIFF", 4);
+    put32(hdr + 4, riff_size);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    put32(hdr + 16, 16);
+    put16(hdr + 20, 1);
+    put16(hdr + 22, channels);
+    put32(hdr + 24, sample_rate);
+    put32(hdr + 28, byte_rate);
+    put16(hdr + 32, block_align);
+    put16(hdr + 34, bits);
+    std::memcpy(hdr + 36, "data", 4);
+    put32(hdr + 40, data_bytes);
+}
+
+void PostRecord(RecordResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<RecordResult> resolved(
+                    static_cast<RecordResult*>(data));
+                if (resolved->session !=
+                    s_session.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (!resolved->ok) {
+                    ApplyPhase(Phase::Detail);
+                    SetStatus(resolved->error.c_str());
+                    return;
+                }
+                s_wav = std::move(resolved->wav);
+                ApplyPhase(Phase::Preview);
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%s %d.%d s",
+                              I18n::T("已录"), resolved->duration_ms / 1000,
+                              (resolved->duration_ms / 100) % 10);
+                SetStatus(buf);
+            },
+            result) != LV_RESULT_OK) {
+        delete result;
+    }
+}
+
+void StartRecording() {
+    if (s_current >= s_tasks.size()) {
+        return;
+    }
+    ApplyPhase(Phase::Recording);
+    SetStatus(I18n::T("正在录音，讲完点「停止」"));
+    s_stop_recording.store(false, std::memory_order_release);
+
+    auto* context = new RecordResult{};
+    context->session = s_session.load(std::memory_order_relaxed);
+
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<RecordResult*>(arg);
+                auto& as = Application::GetInstance().GetAudioService();
+                void* raw = heap_caps_malloc(kMaxRecordBytes,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (raw == nullptr) {
+                    raw = heap_caps_malloc(kMaxRecordBytes, MALLOC_CAP_8BIT);
+                }
+                if (raw == nullptr) {
+                    result->error = I18n::T("内存不足，无法录音");
+                    PostRecord(result);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+                auto* buffer = static_cast<uint8_t*>(raw);
+
+                // 录音期间关掉唤醒词，避免自己把自己叫醒。
+                const bool wake_was_running = as.IsWakeWordRunning();
+                if (wake_was_running) {
+                    as.EnableWakeWordDetection(false);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
+
+                size_t written = 0;
+                std::vector<int16_t> frame;
+                frame.reserve(kSamplesPerFrame);
+                const int64_t start_us = esp_timer_get_time();
+                while (!s_stop_recording.load(std::memory_order_acquire) &&
+                       s_active.load(std::memory_order_relaxed)) {
+                    if (!as.ReadAudioData(frame, kSampleRate,
+                                          kSamplesPerFrame)) {
+                        vTaskDelay(pdMS_TO_TICKS(5));
+                        continue;
+                    }
+                    const size_t bytes = frame.size() * sizeof(int16_t);
+                    if (written + bytes > kMaxRecordBytes) {
+                        break;
+                    }
+                    std::memcpy(buffer + written, frame.data(), bytes);
+                    written += bytes;
+                    if ((esp_timer_get_time() - start_us) / 1000 >=
+                        kMaxRecordSeconds * 1000) {
+                        break;
+                    }
+                }
+
+                if (wake_was_running &&
+                    Application::GetInstance().IsVoiceUiActive()) {
+                    as.EnableWakeWordDetection(true);
+                }
+
+                result->duration_ms =
+                    static_cast<int>((esp_timer_get_time() - start_us) / 1000);
+                if (result->duration_ms < kMinRecordMs || written < 4096) {
+                    heap_caps_free(buffer);
+                    result->error = I18n::T("录音太短，再讲一次");
+                    PostRecord(result);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+
+                uint8_t header[44];
+                FillWavHeader(header, static_cast<uint32_t>(written));
+                result->wav.reserve(sizeof(header) + written);
+                result->wav.assign(reinterpret_cast<const char*>(header),
+                                   sizeof(header));
+                result->wav.append(reinterpret_cast<const char*>(buffer),
+                                   written);
+                heap_caps_free(buffer);
+                result->ok = true;
+                PostRecord(result);
+                vTaskDelete(nullptr);
+            },
+            "math_record", 8192, context, 4, nullptr) != pdPASS) {
+        delete context;
+        ApplyPhase(Phase::Detail);
+        SetStatus(I18n::T("录音启动失败"));
+    }
+}
+
+void StopRecording() {
+    s_stop_recording.store(true, std::memory_order_release);
+    SetStatus(I18n::T("正在保存录音…"));
+}
+
+void CancelPreview() {
+    s_wav.clear();
+    ApplyPhase(Phase::Detail);
+    SetStatus(I18n::T("已取消这次录音"));
+}
+
+// ---------------------------------------------------------------------------
+// 上传 + 等批改
+// ---------------------------------------------------------------------------
+struct UploadResult {
+    uint32_t session = 0;
+    size_t index = 0;
+    std::string id;
+    std::string wav;
+    bool ok = false;
+    std::string error;
+    MathTask task;
+};
+
+void PostUpload(UploadResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<UploadResult> resolved(
+                    static_cast<UploadResult*>(data));
+                if (resolved->session !=
+                    s_session.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                s_upload_busy.store(false, std::memory_order_release);
+                if (resolved->index >= s_tasks.size()) {
+                    return;
+                }
+                if (!resolved->ok) {
+                    ApplyPhase(Phase::Preview);
+                    SetStatus(resolved->error.c_str());
+                    return;
+                }
+                if (resolved->index < s_tasks.size()) {
+                    MathTask& task = s_tasks[resolved->index];
+                    const std::string keep_id = task.id;
+                    const std::string keep_title = task.title;
+                    const std::string keep_problem = task.problem;
+                    const std::string keep_date = task.date;
+                    task = resolved->task;
+                    if (task.id.empty()) {
+                        task.id = keep_id;
+                    }
+                    if (task.title.empty()) {
+                        task.title = keep_title;
+                    }
+                    if (task.problem.empty()) {
+                        task.problem = keep_problem;
+                    }
+                    if (task.date.empty()) {
+                        task.date = keep_date;
+                    }
+                }
+                RefreshDetailText();
+                ApplyPhase(Phase::Done);
+                SetStatus(s_tasks[resolved->index].feedback.empty()
+                              ? I18n::T("已上传，等老师批改")
+                              : I18n::T("批改完成，看看老师的建议"));
+            },
+            result) != LV_RESULT_OK) {
+        s_upload_busy.store(false, std::memory_order_release);
+        delete result;
+    }
+}
+
+void StartUpload() {
+    if (s_wav.empty() || s_current >= s_tasks.size()) {
+        SetStatus(I18n::T("没有可上传的录音"));
+        return;
+    }
+    if (s_upload_busy.exchange(true)) {
+        return;
+    }
+    ApplyPhase(Phase::Grading);
+    SetStatus(I18n::T("正在上传并等待批改…"));
+
+    auto* context = new UploadResult{};
+    context->session = s_session.load(std::memory_order_relaxed);
+    context->index = s_current;
+    context->id = s_tasks[s_current].id;
+    context->wav = std::move(s_wav);
+    context->task = s_tasks[s_current];
+
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<UploadResult*>(arg);
+                if (!MathClient::UploadAttempt(result->id,
+                                               std::move(result->wav),
+                                               result->task, result->error)) {
+                    PostUpload(result);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+                // 上传成功后轮询批改结果，最多等 90 秒。
+                const int64_t start_us = esp_timer_get_time();
+                while (s_active.load(std::memory_order_relaxed) &&
+                       (esp_timer_get_time() - start_us) / 1000 <
+                           kGradingTimeoutMs) {
+                    vTaskDelay(pdMS_TO_TICKS(kGradingPollMs));
+                    if (!s_active.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    MathTask latest = result->task;
+                    std::string poll_error;
+                    if (MathClient::FetchFeedback(result->id, latest,
+                                                  poll_error)) {
+                        result->task = latest;
+                        if (latest.status == "done" &&
+                            !latest.feedback.empty()) {
+                            break;
+                        }
+                    }
+                }
+                result->ok = true;
+                PostUpload(result);
+                vTaskDelete(nullptr);
+            },
+            "math_upload", 8192, context, 4, nullptr) != pdPASS) {
+        s_upload_busy.store(false, std::memory_order_release);
+        delete context;
+        ApplyPhase(Phase::Preview);
+        SetStatus(I18n::T("上传启动失败"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 事件
+// ---------------------------------------------------------------------------
+void OnRecordClicked(lv_event_t* /*event*/) {
+    if (s_phase == Phase::Recording) {
+        StopRecording();
+        return;
+    }
+    if (s_phase == Phase::Grading) {
+        return;
+    }
+    if (s_current < s_tasks.size() &&
+        s_tasks[s_current].attempts >= kMaxAttempts) {
+        SetStatus(I18n::T("这道题已经讲满 3 次"));
+        return;
+    }
+    StartRecording();
+}
+
+void OnCancelClicked(lv_event_t* /*event*/) {
+    CancelPreview();
+}
+
+void OnUploadClicked(lv_event_t* /*event*/) {
+    StartUpload();
+}
+
+void OnRefreshClicked(lv_event_t* /*event*/) {
+    StartFetch();
+}
+
+void OnBackClicked(lv_event_t* /*event*/) {
+    if (s_phase != Phase::List && s_ui.detail_page != nullptr &&
+        !lv_obj_has_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN)) {
+        s_stop_recording.store(true, std::memory_order_release);
+        ShowList();
+        return;
+    }
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_active.store(false, std::memory_order_release);
+    lv_obj_t* old_screen = lv_screen_active();
+    lv_obj_t* target = s_return_screen;
+    s_return_screen = nullptr;
+    if (target == nullptr || target == old_screen) {
+        target = HomeScreen::Create();
+    }
+    lv_screen_load(target);
+    if (old_screen != nullptr && old_screen != target) {
+        lv_obj_delete_async(old_screen);
+    }
+}
+
+void OnTaskClicked(lv_event_t* event) {
+    ShowDetail(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+}
+
+void OnScreenUnloaded(lv_event_t* event) {
+    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    if (target != s_ui.screen) {
+        return;
+    }
+    s_stop_recording.store(true, std::memory_order_release);
+    s_active.store(false, std::memory_order_release);
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_fetch_busy.store(false, std::memory_order_release);
+    s_upload_busy.store(false, std::memory_order_release);
+}
+
+void OnScreenDeleted(lv_event_t* event) {
+    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    if (target != s_ui.screen) {
+        return;
+    }
+    s_active.store(false, std::memory_order_release);
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_tasks.clear();
+    s_wav.clear();
+    s_ui = Ui{};
+}
+
+lv_obj_t* MakeCard(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
+                   int32_t h) {
+    lv_obj_t* card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_pos(card, x, y);
+    lv_obj_set_size(card, w, h);
+    lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x233252), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 14, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(card, LV_DIR_VER);
+    return card;
+}
+
+}  // namespace
+
+lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
+    lv_obj_t* screen = lv_obj_create(nullptr);
+    lv_obj_set_size(screen, kPanelSize, kPanelSize);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(kColorBg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(screen, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(screen, 0, LV_PART_MAIN);
+    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ui = Ui{};
+    s_ui.screen = screen;
+    s_return_screen = return_screen;
+    s_phase = Phase::List;
+
+    lv_obj_t* back = MakeButton(screen, 16, 20, 72, 72, "", 0x1E2A45,
+                                OnBackClicked);
+    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_t* back_icon = lv_image_create(back);
+    lv_image_set_src(back_icon, "A:ic_app_back.spng");
+    lv_obj_remove_flag(back_icon, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(back_icon);
+
+    lv_obj_t* title = lv_label_create(screen);
+    lv_label_set_text(title, I18n::T("数学丢"));
+    lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
+    screen_make_input_passive(title);
+
+    MakeButton(screen, 592, 26, 108, 56, I18n::T("刷新"), 0x1E2A45,
+               OnRefreshClicked);
+
+    // ---- 列表页 ----
+    s_ui.list_page = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_ui.list_page);
+    lv_obj_set_pos(s_ui.list_page, 0, 92);
+    lv_obj_set_size(s_ui.list_page, kPanelSize, 560);
+    lv_obj_set_style_bg_opa(s_ui.list_page, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_remove_flag(s_ui.list_page, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ui.list = lv_obj_create(s_ui.list_page);
+    lv_obj_remove_style_all(s_ui.list);
+    lv_obj_set_pos(s_ui.list, 20, 0);
+    lv_obj_set_size(s_ui.list, 680, 520);
+    lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
+    lv_obj_set_flex_flow(s_ui.list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(s_ui.list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
+
+    s_ui.list_status = lv_label_create(s_ui.list_page);
+    lv_label_set_text(s_ui.list_status, "");
+    lv_obj_set_width(s_ui.list_status, 660);
+    lv_label_set_long_mode(s_ui.list_status, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(s_ui.list_status, &font_puhui_20_4,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.list_status, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_ui.list_status, LV_TEXT_ALIGN_CENTER,
+                                LV_PART_MAIN);
+    lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 528);
+    screen_make_input_passive(s_ui.list_status);
+
+    // ---- 详情页 ----
+    s_ui.detail_page = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_ui.detail_page);
+    lv_obj_set_pos(s_ui.detail_page, 0, 92);
+    lv_obj_set_size(s_ui.detail_page, kPanelSize, 620);
+    lv_obj_set_style_bg_opa(s_ui.detail_page, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_remove_flag(s_ui.detail_page, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN);
+
+    s_ui.detail_title = lv_label_create(s_ui.detail_page);
+    lv_label_set_text(s_ui.detail_title, "");
+    lv_obj_set_pos(s_ui.detail_title, 30, 0);
+    lv_obj_set_size(s_ui.detail_title, 660, 34);
+    lv_label_set_long_mode(s_ui.detail_title, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(s_ui.detail_title, &font_puhui_20_4,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.detail_title, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.detail_title);
+
+    lv_obj_t* problem_card = MakeCard(s_ui.detail_page, 30, 40, 660, 150);
+    s_ui.problem = lv_label_create(problem_card);
+    lv_label_set_text(s_ui.problem, "");
+    lv_obj_set_width(s_ui.problem, 620);
+    lv_label_set_long_mode(s_ui.problem, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_ui.problem, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.problem, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.problem);
+
+    lv_obj_t* feedback_card = MakeCard(s_ui.detail_page, 30, 200, 660, 190);
+    s_ui.feedback = lv_label_create(feedback_card);
+    lv_label_set_text(s_ui.feedback, "");
+    lv_obj_set_width(s_ui.feedback, 620);
+    lv_label_set_long_mode(s_ui.feedback, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_ui.feedback, &font_puhui_20_4,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.feedback, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.feedback);
+
+    s_ui.attempts = lv_label_create(s_ui.detail_page);
+    lv_label_set_text(s_ui.attempts, "");
+    lv_obj_set_pos(s_ui.attempts, 30, 400);
+    lv_obj_set_style_text_font(s_ui.attempts, &font_puhui_20_4,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.attempts, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.attempts);
+
+    s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 440, 220, 92,
+                                 I18n::T("开始讲题"), kColorRecord,
+                                 OnRecordClicked);
+    s_ui.cancel_btn = MakeButton(s_ui.detail_page, 130, 548, 200, 72,
+                                 I18n::T("取消"), 0x334155, OnCancelClicked);
+    s_ui.upload_btn = MakeButton(s_ui.detail_page, 390, 548, 200, 72,
+                                 I18n::T("确认上传"), kColorAccent,
+                                 OnUploadClicked);
+    SetButtonHidden(s_ui.cancel_btn, true);
+    SetButtonHidden(s_ui.upload_btn, true);
+
+    s_ui.status = lv_label_create(s_ui.detail_page);
+    lv_label_set_text(s_ui.status, "");
+    lv_obj_set_pos(s_ui.status, 30, 624);
+    lv_obj_set_width(s_ui.status, 660);
+    lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.status, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_CENTER,
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.status);
+
+    lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
+                        nullptr);
+    lv_obj_add_event_cb(screen, OnScreenDeleted, LV_EVENT_DELETE, nullptr);
+    return screen;
+}
+
+void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
+    if (event == SCREEN_LIFECYCLE_LOAD) {
+        ESP_LOGI(TAG, "load: math_screen");
+        s_active.store(true, std::memory_order_release);
+        s_session.fetch_add(1, std::memory_order_acq_rel);
+        s_fetch_busy.store(false, std::memory_order_release);
+        s_upload_busy.store(false, std::memory_order_release);
+        ShowList();
+        StartFetch();
+    } else {
+        ESP_LOGI(TAG, "unload: math_screen");
+        s_stop_recording.store(true, std::memory_order_release);
+        s_active.store(false, std::memory_order_release);
+        s_session.fetch_add(1, std::memory_order_acq_rel);
+        s_fetch_busy.store(false, std::memory_order_release);
+        s_upload_busy.store(false, std::memory_order_release);
+    }
+}
