@@ -57,8 +57,9 @@
   - 新工作区或 CI 首次构建会自动按 defaults 生成 sdkconfig，无需手工拷贝。
 - `ota_1` overflow warning (`Part 'ota_1' ... overflow`) is expected: partition layout
   `partitions/v1/32m_dual.csv` reserves ota_1 for another purpose.
-- One merged flashable image is produced with `esptool merge_bin` from `build/flash_args`
-  offsets; flashing always writes it at `0x0`.
+- 合并镜像（`esptool merge_bin` 的产物）**只用于产线/救砖**，日常烧录不要用：
+  整包从 0x0 写入会把 NVS 区域填成 0xFF，抹掉 WiFi 密码与全部设置。
+  日常按分区写入，见文末“烧录方式”。
 
 ## Known traps
 
