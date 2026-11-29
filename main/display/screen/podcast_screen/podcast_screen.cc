@@ -1492,21 +1492,9 @@ void ReturnHome() {
              static_cast<int>((esp_timer_get_time() - started_us) / 1000));
 }
 
-// 播放中先停回节目列表，列表页再点才离开播客页。
+// 返回键直接离开播客页（播放中先停播放再回上一屏），不再先退回列表。
 void HandleBack() {
     CancelClickWatchdog();
-    if (s_playing || s_paused) {
-        s_preparing_play.store(false, std::memory_order_release);
-        s_playback_active.store(false, std::memory_order_release);
-        PodcastPlayer::Stop();
-        s_playing = false;
-        s_paused = false;
-        s_current_title.clear();
-        UpdateControls(false, false);
-        RebuildList();
-        SetStatusDirect(I18n::T("选择节目开始播放"));
-        return;
-    }
     ReturnHome();
 }
 
