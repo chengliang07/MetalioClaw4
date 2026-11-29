@@ -64,6 +64,7 @@ void SystemReset::ResetToFactory() {
 }
 
 void SystemReset::RestartInSeconds(int seconds) {
+    ESP_LOGW(TAG, "REBOOT_REASON=factory_reset");
     for (int i = seconds; i > 0; i--) {
         ESP_LOGI(TAG, "Resetting in %d seconds", i);
         vTaskDelay(1000 / portTICK_PERIOD_MS);

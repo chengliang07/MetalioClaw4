@@ -1525,6 +1525,7 @@ void on_screen_unloaded(lv_event_t* /*e*/) {
 // ---------------------------------------------------------------------------
 void switch_network_task(void* /*arg*/) {
     vTaskDelay(pdMS_TO_TICKS(1500));
+    ESP_LOGW("NetworkScreen", "REBOOT_REASON=switch_network");
     if (auto* dual = GetDualNetworkBoard()) {
         dual->SwitchNetworkType();
     } else {

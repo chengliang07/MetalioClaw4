@@ -220,6 +220,7 @@ void WifiBoard::SetPowerSaveMode(bool enabled) {
 }
 
 void WifiBoard::ResetWifiConfiguration() {
+    ESP_LOGW(TAG, "REBOOT_REASON=reset_wifi_config");
     // Set a flag and reboot the device to enter the network configuration mode
     {
         Settings settings("wifi", true);
