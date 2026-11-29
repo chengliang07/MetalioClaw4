@@ -14,4 +14,8 @@ public:
     static void ShowUserText(const char* text);
     static void ShowAssistantText(const char* text);
     static void ClearText();
+
+    // 语音触发的动作：stomp / bow / turn / hop / wave / stretch / sleep /
+    // heart / wink。任意线程可调用，内部投递到 LVGL 线程执行。
+    static void PlayMotionById(const char* motion);
 };

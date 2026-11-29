@@ -125,6 +125,7 @@ private:
     void CancelVoiceUiHardRelease();
     void ScheduleVoiceUiStartRetry(uint32_t epoch);
     bool TryEnableWakeWordForVoiceUi();
+    void PrewarmAudioChannel();
 
     bool has_server_time_ = false;
     // 跨任务读写（主任务写在协议 RX 任务里读），必须原子。
