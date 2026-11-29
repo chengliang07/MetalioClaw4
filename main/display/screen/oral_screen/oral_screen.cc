@@ -145,6 +145,9 @@ lv_obj_t* s_assistant_row = nullptr;
 lv_obj_t* s_user_text_label = nullptr;
 lv_obj_t* s_user_text_bubble = nullptr;
 lv_obj_t* s_user_row = nullptr;
+// 本轮用户气泡是否已经建好。为 false 时来文本就新建一条，为 true 就原地更新。
+// 用它取代“清指针”的判断，避免同一句被建两次。
+bool s_user_turn_open = false;
 lv_obj_t* s_chat = nullptr;
 // 状态胶囊：容器 + 发光圆点，颜色跟 State 走。
 lv_obj_t* s_status_pill = nullptr;
@@ -436,7 +439,9 @@ bool response_says_goodbye() {
     if (text.empty()) return false;
     // 只有“整句就是道别”才算结束会话。之前只要出现 see you / 再见 就退出，
     // 辅导老师一句 "See you next time" 会把会话直接掐掉（表现为“自动等待唤醒”）。
-    if (text.size() > 40) return false;
+    // 道别往往是一整句（"Goodbye! It was nice practicing with you today."），
+    // 原来卡在 40 字节，长一点的告别永远判不出来，会话就一直停在聆听中。
+    if (text.size() > 160) return false;
     if (text.find("再见") != std::string::npos ||
         text.find("拜拜") != std::string::npos ||
         text.find("下次见") != std::string::npos ||
@@ -561,17 +566,24 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_answer.clear();
             }
             if (item->reset_user) {
-                s_user_text_label = nullptr;
-                s_user_text_bubble = nullptr;
-                s_user_row = nullptr;
-                std::lock_guard<std::mutex> lock(s_text_mutex);
-                s_user_text.clear();
+                // 只标记“新的一轮”，不清指针：清空后同一句的 done 会再建一条，
+                // 屏幕上就是两条一样的字幕；随后一条被过期回收，看着像“合并”。
+                s_user_turn_open = false;
             }
             // 用户气泡先占位（"…"）再回填：新模型的 ASR 转写比 response.start
             // 晚到，先建 Assistant 气泡会导致 AI 气泡跑到用户前面。
             // 空文本表示“本轮到结束都没拿到转写”，直接删掉占位气泡。
             if (item->replace_user && item->role == BubbleRole::User) {
                 if (item->append.empty()) {
+                    // 只在气泡里还是占位 "…" 时才回收；已经回填过正文就别删，
+                    // 否则会把这一轮的正文气泡删掉。
+                    bool placeholder_only = false;
+                    {
+                        std::lock_guard<std::mutex> lock(s_text_mutex);
+                        placeholder_only = s_user_text.empty() ||
+                                           s_user_text == "…";
+                    }
+                    if (!placeholder_only) return;
                     if (s_user_row != nullptr) {
                         lv_obj_t* row = s_user_row;
                         s_user_row = nullptr;
@@ -586,7 +598,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                     }
                     return;
                 }
-                if (s_user_text_label != nullptr) {
+                if (s_user_text_label != nullptr && s_user_turn_open) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     s_user_text = item->append;
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
@@ -621,7 +633,8 @@ bool post_ui(uint32_t session, State state, const char* status,
                 }
             }
             if (item->append.empty() || s_chat == nullptr) return;
-            if (item->append_user && item->role == BubbleRole::User && s_user_text_label != nullptr) {
+            if (item->append_user && item->role == BubbleRole::User &&
+                s_user_text_label != nullptr && s_user_turn_open) {
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_user_text += item->append;
                 lv_label_set_text(s_user_text_label, s_user_text.c_str());
@@ -804,6 +817,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_user_text_label = label;
                 s_user_text_bubble = bubble;
                 s_user_row = row;
+                s_user_turn_open = true;
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_user_text = item->append;
                 ESP_LOGI(TAG, "user bubble created %u bytes",
