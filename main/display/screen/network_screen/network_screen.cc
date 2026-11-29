@@ -894,12 +894,56 @@ void on_saved_set_default(lv_event_t* e) {
     refresh_saved_list();
 }
 
+struct RemoveSavedArg {
+    int index;
+    bool clear_all;
+};
+
+// 删除/清空已保存 WiFi 必须在独立任务里做：SsidManager 内部会
+// nvs_set / nvs_erase_key / nvs_commit，在 LVGL 任务里写 flash 会整机卡死，
+// 真机表现为蓝屏重启。
+void remove_saved_task(void* param) {
+    auto* arg = static_cast<RemoveSavedArg*>(param);
+    ESP_LOGI(TAG, "[del] task begin idx=%d clear=%d", arg->index, arg->clear_all ? 1 : 0);
+    if (arg->clear_all) {
+        SsidManager::GetInstance().Clear();
+    } else {
+        SsidManager::GetInstance().RemoveSsid(arg->index);
+    }
+    // 已保存列表空了就主动断开并清空站点配置：否则 WifiStation 会拿旧密码反复重连，
+    // 既让设置页连不上也容易在切换过程中出问题。
+    if (SsidManager::GetInstance().GetSsidList().empty()) {
+        esp_wifi_disconnect();
+        wifi_config_t wc = {};
+        esp_wifi_get_config(WIFI_IF_STA, &wc);
+        wc.sta.ssid[0] = '\\0';
+        wc.sta.password[0] = '\\0';
+        wc.sta.bssid_set = false;
+        wc.sta.channel = 0;
+        esp_wifi_set_config(WIFI_IF_STA, &wc);
+    }
+    ESP_LOGI(TAG, "[del] task done");
+    const bool clear_all = arg->clear_all;
+    delete arg;
+    lv_async_call(
+        [](void* p2) {
+            if (!s_screen_active) return;
+            const bool clear = (p2 != nullptr);
+            post_status(clear ? "所有网络已被清除" : "已删除该网络", kColorSuccess);
+            refresh_saved_list();
+        },
+        clear_all ? reinterpret_cast<void*>(1) : nullptr);
+    vTaskDelete(nullptr);
+}
+
 void on_saved_remove(lv_event_t* e) {
     auto* ctx = static_cast<SavedActionCtx*>(lv_event_get_user_data(e));
     if (ctx == nullptr) return;
-    SsidManager::GetInstance().RemoveSsid(ctx->index);
-    post_status(I18n::T("已删除该网络"), kColorSuccess);
-    refresh_saved_list();
+    auto* arg = new RemoveSavedArg{ctx->index, false};
+    if (xTaskCreate(remove_saved_task, "wifi_del", 4096, arg, 4, nullptr) != pdPASS) {
+        delete arg;
+        ESP_LOGE(TAG, "[del] create task failed");
+    }
 }
 
 void on_saved_btn_delete(lv_event_t* e) {
@@ -907,9 +951,11 @@ void on_saved_btn_delete(lv_event_t* e) {
 }
 
 void on_clear_all_saved(lv_event_t* /*e*/) {
-    SsidManager::GetInstance().Clear();
-    post_status(I18n::T("已清空所有已保存网络"), kColorSuccess);
-    refresh_saved_list();
+    auto* arg = new RemoveSavedArg{0, true};
+    if (xTaskCreate(remove_saved_task, "wifi_del", 4096, arg, 4, nullptr) != pdPASS) {
+        delete arg;
+        ESP_LOGE(TAG, "[del] create task failed (clear)");
+    }
 }
 
 void rebuild_saved_list_now() {
