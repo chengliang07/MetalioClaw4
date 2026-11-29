@@ -509,7 +509,7 @@ void AudioCacheWorker(void* data) {
     DeleteCurrentPsramTask();
 }
 
-void StartAudioCacheWorker(size_t max_items = kMaxCachedEpisodes) {
+[[maybe_unused]] void StartAudioCacheWorker(size_t max_items = kMaxCachedEpisodes) {
     if (!s_screen_active.load(std::memory_order_acquire) ||
         s_items.empty()) {
         return;
@@ -933,14 +933,9 @@ void PrefetchFirstPlayUrlWorker(void* data) {
             !IsCurrentSession(session)) {
             continue;
         }
-        if (SdCardManager::GetInstance().IsMounted()) {
-            // 有 SD 卡：后台按顺序把整集缓存到本地（最多 12 集，播放时自动让路）。
-            // 缓存过的那一集点播走文件，出声约 0.2 秒——不管用户点第几集，
-            // 只要它在后台已经轮到了就快。
-            ESP_LOGI(TAG, "prefetch episodes to SD");
-            StartAudioCacheWorker();
-            continue;
-        }
+        // 不再在列表页预下载整集：实测它和点播抢同一条链路/TLS，
+        // 一集都下不完，还把首播拖到 10 秒以上、第二次点播直接超时。
+        // 现在只做"预开流"，占用更小、对点播是加速而不是抢占。
         std::string prepare_error;
         // 预开流会长期占住一条 TLS + 一块播放缓冲；内部 RAM 不宽裕时宁可不预开，
         // 也不能把别的模块挤到 CreateHttp 失败。
