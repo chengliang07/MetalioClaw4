@@ -515,13 +515,16 @@ void StartAudioCacheWorker(size_t max_items = kMaxCachedEpisodes) {
         return;
     }
     if (!SdCardManager::GetInstance().IsMounted()) {
+        ESP_LOGW(TAG, "cache skip: no SD card");
         return;
     }
     auto* dual = dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());
     if (dual == nullptr || dual->GetNetworkType() != NetworkType::WIFI) {
+        ESP_LOGW(TAG, "cache skip: not WiFi");
         return;
     }
     if (s_download_running.exchange(true, std::memory_order_acq_rel)) {
+        ESP_LOGI(TAG, "cache skip: already running");
         return;
     }
     auto* arg = new AudioCacheTaskArg{};
@@ -1171,6 +1174,7 @@ void RebuildList() {
         lv_obj_set_style_border_width(row, is_current ? 2 : 0, LV_PART_MAIN);
         lv_obj_set_style_border_color(row, lv_color_hex(kColorAccent),
                                       LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(row, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_all(row, 0, LV_PART_MAIN);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
@@ -1186,6 +1190,7 @@ void RebuildList() {
         lv_obj_set_size(avatar, 60, 60);
         lv_obj_set_style_radius(avatar, 18, LV_PART_MAIN);
         lv_obj_set_style_border_width(avatar, 0, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(avatar, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_all(avatar, 0, LV_PART_MAIN);
         lv_obj_set_style_bg_color(avatar, lv_color_hex(kColorAccentDeep),
                                   LV_PART_MAIN);
@@ -1620,11 +1625,11 @@ lv_obj_t* PodcastScreen::Create(lv_obj_t* return_screen) {
     s_ui.list = list;
     lv_obj_set_pos(list, kListX, kListY);
     lv_obj_set_size(list, kListWidth, kListHeight);
-    lv_obj_set_style_bg_color(list, lv_color_hex(kColorPanel),
-                              LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(list, 22, LV_PART_MAIN);
+    // 列表容器本身完全透明：原来那块深色圆角面板就是列表后面的大块背景。
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_radius(list, 0, LV_PART_MAIN);
     lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(list, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_row(list, 10, LV_PART_MAIN);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
