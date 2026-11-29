@@ -1,4 +1,5 @@
 #include "system_reset.h"
+#include "reboot_reason.h"
 
 #include <esp_log.h>
 #include <nvs_flash.h>
@@ -65,6 +66,7 @@ void SystemReset::ResetToFactory() {
 
 void SystemReset::RestartInSeconds(int seconds) {
     ESP_LOGW(TAG, "REBOOT_REASON=factory_reset");
+    RebootReason::Set("factory_reset");
     for (int i = seconds; i > 0; i--) {
         ESP_LOGI(TAG, "Resetting in %d seconds", i);
         vTaskDelay(1000 / portTICK_PERIOD_MS);

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "application.h"
+#include "reboot_reason.h"
 #include "board.h"
 #include "i18n.h"
 #include "settings.h"
@@ -288,6 +289,9 @@ extern "C" void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    // 开机第一行就告诉上一次是谁要求重启的（见 reboot_reason.h）
+    RebootReason::LogAtBoot(static_cast<int>(esp_reset_reason()));
 
     // UI locale from NVS (must run before first screen create).
     I18n::Init();

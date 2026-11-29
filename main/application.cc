@@ -1,4 +1,5 @@
 #include "application.h"
+#include "reboot_reason.h"
 #include "podcast_screen/podcast_player.h"
 #include "utils/api_gate.h"
 #include "board.h"
@@ -1195,6 +1196,7 @@ void Application::SetDeviceState(DeviceState state) {
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
     ESP_LOGW(TAG, "REBOOT_REASON=application_reboot");
+    RebootReason::Set("application_reboot");
     // 重启前关背光，避免过渡花屏/蓝屏；不写 NVS，下次启动仍按原亮度恢复。
     if (Backlight* bl = Board::GetInstance().GetBacklight()) {
         bl->SetBrightness(0, false);
