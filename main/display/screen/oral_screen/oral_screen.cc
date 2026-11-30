@@ -1136,7 +1136,12 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         // 进入后先由 AI 打招呼：relay 收到 response.create 会用后台配置的
         // greeting 触发一次回答，不用等用户先开口。
         if (!s_greeted.exchange(true, std::memory_order_acq_rel)) {
-            send_ws_json("{\"type\":\"response.create\"}");
+            // 指令必须是英文：实测用中文 greeting 当 instructions 时模型直接
+            // 返回空回答，英文指令才会真正开口。
+            send_ws_json(
+                "{\"type\":\"response.create\",\"instructions\":\"Greet the "
+                "student with one short friendly English sentence, then wait "
+                "for them to speak.\"}");
         }
         post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
     } else if (std::strcmp(type, "relay.speech_started") == 0) {
