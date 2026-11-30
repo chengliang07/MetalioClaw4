@@ -9,6 +9,10 @@
 
 ## Firmware build policy
 
+- **烧录只能由主窗口执行（硬规则）**：`feat/*` 模块窗口没有烧录权限，禁止运行
+  `scripts/flash-all.ps1`、`scripts/flash-device.ps1`、`esptool` 或任何打开 COM 口的命令，
+  也不得擅自把模块分支合并进 `main`。模块窗口只负责：提交 → push → 用 `scripts/build.ps1` 验证编译，
+  然后请主窗口汇总烧录。（2026-11-30 因模块窗口自行烧录被明确纠正）
 - **烧录前必须先汇总所有模块分支（固定动作，不许只烧自己的改动）**：
   1. 先把本窗口的改动**提交**（工作区有未提交文件时 git 会拒绝合并，且不会有任何提示）
   2. 逐个检查 `english / oral / pet / podcast`：`git -C ../wt-<m> log --oneline main..HEAD`

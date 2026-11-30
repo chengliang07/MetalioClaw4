@@ -383,6 +383,7 @@ void PostFetch(FetchResult* result) {
                 }
                 s_tasks = std::move(resolved->tasks);
                 BuildList();
+                // 页面只显示中文；原始响应摘要只进日志，不给学生看。
                 SetListStatus(s_tasks.empty()
                                   ? I18n::T("今天还没有数学讲题任务")
                                   : "");
