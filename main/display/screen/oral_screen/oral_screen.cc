@@ -150,6 +150,12 @@ lv_obj_t* s_user_row = nullptr;
 // 每“真正新开一句”自增一次；UI 只按 turn id 决定新建还是更新用户气泡。
 // 这样不再依赖清指针/布尔标记，VAD 重复触发也不会多出气泡。
 std::atomic<uint32_t> s_turn_seq{0};
+// 本句是否已经由 speech_started 分配过 turn id（speech_stopped 只做兜底）
+std::atomic<bool> s_turn_started{false};
+// UI 线程：上一次用户气泡更新的时间，用于把“同一句被拆成两轮”并回一条
+uint32_t s_last_user_update_ms = 0;
+// 自动打招呼实测会卡住首轮（模型空回答），先关掉
+constexpr bool kAutoGreet = false;
 // 进页面后是否已经让 AI 打过招呼（每次进页面只打一次）
 std::atomic<bool> s_greeted{false};
 std::atomic<uint32_t> s_last_speech_ms{0};
@@ -600,7 +606,15 @@ bool post_ui(uint32_t session, State state, const char* status,
                     return;
                 }
                 if (item->append.empty()) return;
-                if (item->turn == s_ui_turn && s_user_text_label != nullptr) {
+                // 同一轮，或“4 秒内的下一轮”（同一句被 VAD 拆成两轮的后遗症）
+                // 都并回同一条气泡，宁可不新建也不要在屏幕上出现两条。
+                const uint32_t now_ui = now_ms();
+                const bool recent =
+                    s_user_text_label != nullptr &&
+                    s_last_user_update_ms != 0 &&
+                    now_ui - s_last_user_update_ms < 4000;
+                if (s_user_text_label != nullptr &&
+                    (item->turn == s_ui_turn || recent)) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     if (item->append_user) {
                         s_user_text += item->append;
@@ -611,6 +625,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                     resize_bubble(s_user_text_bubble, s_user_text_label,
                                   s_user_text.c_str(), true);
                     scroll_chat_to_bottom();
+                    s_last_user_update_ms = now_ui;
                     ESP_LOGI(TAG, "user bubble updated %u bytes turn=%u",
                              (unsigned)s_user_text.size(), (unsigned)item->turn);
                     return;
@@ -812,6 +827,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_user_text_bubble = bubble;
                 s_user_row = row;
                 s_ui_turn = item->turn;
+                s_last_user_update_ms = now_ms();
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_user_text = item->append;
                 ESP_LOGI(TAG, "user bubble created %u bytes",
@@ -1135,7 +1151,8 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         s_user_transcript_closed.store(false, std::memory_order_release);
         // 进入后先由 AI 打招呼：relay 收到 response.create 会用后台配置的
         // greeting 触发一次回答，不用等用户先开口。
-        if (!s_greeted.exchange(true, std::memory_order_acq_rel)) {
+        if (kAutoGreet &&
+            !s_greeted.exchange(true, std::memory_order_acq_rel)) {
             // 指令必须是英文：实测用中文 greeting 当 instructions 时模型直接
             // 返回空回答，英文指令才会真正开口。
             send_ws_json(
@@ -1153,6 +1170,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         if (last_speech == 0 || now_speech - last_speech >= 400) {
             s_last_speech_ms.store(now_speech, std::memory_order_release);
             s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
+            s_turn_started.store(true, std::memory_order_release);
             ESP_LOGI(TAG, "speech_started -> turn %u",
                      (unsigned)s_turn_seq.load(std::memory_order_acquire));
         }
@@ -1171,15 +1189,18 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_last_audio_ms.store(now, std::memory_order_relaxed);
             s_rstart_ms.store(now, std::memory_order_relaxed);
         }
-        // turn id 正常在 speech_started 分配；这里只是兜底（上游没给 started
-        // 事件时），且 400ms 内的抖动不再重复分配。
+        // turn id 正常在 speech_started 分配。只有本轮完全没收到 started 时
+        // 才在这里补分配 —— 否则一句说完必定再多分配一个 id，就是重复气泡。
         {
             const uint32_t now_speech = now_ms();
             const uint32_t last_speech =
                 s_last_speech_ms.load(std::memory_order_acquire);
-            if (last_speech == 0 || now_speech - last_speech >= 400) {
+            if (!s_turn_started.exchange(false, std::memory_order_acq_rel) &&
+                (last_speech == 0 || now_speech - last_speech >= 400)) {
                 s_last_speech_ms.store(now_speech, std::memory_order_release);
                 s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
+                ESP_LOGW(TAG, "speech_stopped fallback -> turn %u",
+                         (unsigned)s_turn_seq.load(std::memory_order_acquire));
             }
         }
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
