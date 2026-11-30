@@ -34,8 +34,8 @@ namespace {
 
 constexpr const char* TAG = "EnglishScreen";
 constexpr uint32_t kChoiceFeedbackMs = 650;
-// 自动发音：等页面画完、反馈音（对/错提示音）播完再起播，避免两路声音叠在一起。
-constexpr uint32_t kAutoPronounceDelayMs = 600;
+// 自动发音：页面一出现就起播（现场反馈 600ms 延时后听不到声音，先去掉延时排查）。
+constexpr uint32_t kAutoPronounceDelayMs = 0;
 constexpr int64_t kTasksCacheFreshSeconds = 30 * 60;
 constexpr int32_t kPanelSize = 720;
 constexpr int32_t kContentX = 24;
@@ -1086,15 +1086,20 @@ bool StartPronunciationForEntry(const EnglishEntry& entry) {
     return true;
 }
 
-// 页面已经画好，延时起播：既躲开对/错提示音，也避免用户刚点完就听见声音。
+// 页面已经画好就起播（延时目前为 0）。
 void AutoPronounceTick(lv_timer_t* timer) {
     s_auto_pronounce_timer = nullptr;
     lv_timer_delete(timer);
     if (!s_screen_active.load(std::memory_order_acquire) || !s_in_review ||
         s_current_index >= s_review.entries.size()) {
+        ESP_LOGW(TAG, "auto pronounce skipped: inactive=%d in_review=%d",
+                 s_screen_active.load(std::memory_order_acquire),
+                 static_cast<int>(s_in_review));
         return;
     }
     const EnglishEntry& entry = s_review.entries[s_current_index];
+    ESP_LOGI(TAG, "auto pronounce: %s",
+             (!entry.phrase.empty() ? entry.phrase : entry.term).c_str());
     if (!StartPronunciationForEntry(entry)) {
         // 没音频就安静停着：自动发音失败不打扰用户，按钮仍可手动重试。
         ESP_LOGW(TAG, "auto pronounce skipped: no audio url");
