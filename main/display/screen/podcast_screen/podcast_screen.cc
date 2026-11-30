@@ -119,6 +119,9 @@ int64_t s_click_us = 0;
 // 点击看门狗：超过 8 秒没出声就重试一次，避免用户对着"正在准备播放..."干等。
 lv_timer_t* s_click_watchdog = nullptr;
 bool s_click_retry_used = false;
+// 当前这次播放用的是直连 CDN 地址；失败一次后降级到 /play 同域代理。
+std::atomic<bool> s_current_direct{false};
+bool s_direct_fallback_done = false;
 
 constexpr const char* kListCachePath = "/sdcard/system/podcast_list.txt";
 constexpr const char* kAudioCacheDir = "/sdcard/system/podcast";
@@ -783,6 +786,9 @@ void BeginPlayAt(size_t index) {
                     const PodcastPlayInfo play =
                         PodcastClient::ResolvePlayUrl(result->podcast_id,
                                                      error);
+                    s_current_direct.store(
+                        play.ok && !PodcastClient::IsOwnHost(play.url),
+                        std::memory_order_relaxed);
                     ESP_LOGI(TAG, "[timing] screen resolve id=%s ok=%d dt=%dms",
                              result->podcast_id.c_str(), play.ok ? 1 : 0,
                              static_cast<int>((esp_timer_get_time() -
@@ -892,6 +898,7 @@ void OnPodcastClicked(lv_event_t* event) {
         lv_event_get_user_data(event)));
     s_url_retried = false;
     s_click_retry_used = false;
+    s_direct_fallback_done = false;
     CancelClickWatchdog();
     BeginPlayAt(index);
 }
@@ -1383,6 +1390,17 @@ void ApplyPlayerEvent(void* data) {
             s_playback_active.store(false, std::memory_order_release);
             s_playing = false;
             s_paused = false;
+            // 直连 CDN 播不了（连接被重置/超时）：降级到 /play 同域代理再试一次。
+            if (s_current_direct.load(std::memory_order_relaxed) &&
+                !s_direct_fallback_done && !s_current_podcast_id.empty()) {
+                s_direct_fallback_done = true;
+                ESP_LOGW(TAG, "direct CDN playback failed, retry via /play");
+                PodcastClient::ReportDirectStreamFailure();
+                PodcastClient::InvalidatePlayUrl(s_current_podcast_id);
+                SetStatusDirect(I18n::T("正在刷新播放地址..."));
+                BeginPlayAt(s_current_index);
+                break;
+            }
             UpdateControls(false, false);
             SetStatusDirect(event->detail.empty()
                                 ? I18n::T("播放失败")

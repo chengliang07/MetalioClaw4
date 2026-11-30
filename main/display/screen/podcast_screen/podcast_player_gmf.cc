@@ -1223,7 +1223,7 @@ void PodcastStartTask(void* arg) {
     // 旧 stop 最坏会卡到一次 HTTP 读超时，全等就是"点一下十几秒"。
     // 不能只判 s_player 为空——预开流被弃用时旧管线还在拆，重叠建流会卡在
     // codec/管线锁上（实测第二次点播停在 io_ready 再也不返回）。
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < 60; ++i) {
         if (generation != s_generation.load(std::memory_order_acquire)) {
             delete play_arg;
             DeleteCurrentPsramTask();

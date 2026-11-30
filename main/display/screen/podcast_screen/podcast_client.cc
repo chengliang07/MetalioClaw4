@@ -62,8 +62,8 @@ struct PlayCacheEntry {
 
 std::mutex s_play_cache_mutex;
 std::vector<PlayCacheEntry> s_play_cache;
-// /stream 直连是否可用：一旦音频请求被判过期/拒绝，就关掉直连、回退到 /play。
-std::atomic<bool> s_direct_stream_enabled{true};
+// 直连 CDN 是否可用：第一次播放失败就关掉，回退走 /play 的同域代理。
+std::atomic<bool> s_direct_cdn_enabled{true};
 
 std::string TrimTrailingSlash(std::string value) {
     while (!value.empty() && value.back() == '/') {
@@ -256,6 +256,11 @@ bool TryCachedPlayUrl(const std::string& podcast_id, PodcastPlayInfo& result) {
     for (const auto& entry : s_play_cache) {
         if (entry.id == podcast_id &&
             entry.expires > now + kExpiryMarginSeconds) {
+            // 直连 CDN 已被判定不可用时，跳过它、改走 /play 的同域代理。
+            if (!s_direct_cdn_enabled.load(std::memory_order_relaxed) &&
+                !UrlBelongsToApiHost(entry.info.url)) {
+                break;
+            }
             result = entry.info;
             ESP_LOGI(TAG, "play url cache hit: %s", podcast_id.c_str());
             return true;
@@ -297,9 +302,12 @@ void PodcastClient::InvalidateAllPlayUrls() {
 }
 
 void PodcastClient::ReportDirectStreamFailure() {
-    if (s_direct_stream_enabled.exchange(false, std::memory_order_acq_rel)) {
-        ESP_LOGW(TAG, "direct /stream rejected, fallback to /play");
+    if (s_direct_cdn_enabled.exchange(false, std::memory_order_acq_rel)) {
+        ESP_LOGW(TAG, "direct CDN unreachable, fallback to /play proxy");
     }
+    // 清掉已种下的直连地址，避免下一次又拿到同一个连不上的 URL。
+    std::lock_guard<std::mutex> lock(s_play_cache_mutex);
+    s_play_cache.clear();
 }
 
 bool IsLeapYear(int year) {
@@ -427,11 +435,9 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
             JsonInt(item, "duration_seconds", "duration");
         podcast.completed = JsonBool(item, "completed", "is_completed");
         // 列表接口若已带回临时播放地址，直接种进缓存，点击时无需再等 /play。
+        // 直连 CDN（*.supabase.co）也收：设备能连就最快，连不上会自动降级回 /play。
         const char* list_play_url = JsonString(item, "play_url", "url");
-        // 只接受同域地址：列表里的 Supabase 直链（*.supabase.co）设备连不上，
-        // 用它反而会连接被重置。同域代理地址（/podcast-audio/sb/...）照用。
-        if (list_play_url[0] != '\0' && !podcast.id.empty() &&
-            UrlBelongsToApiHost(list_play_url)) {
+        if (list_play_url[0] != '\0' && !podcast.id.empty()) {
             PodcastPlayInfo info;
             info.ok = true;
             info.url = list_play_url;
