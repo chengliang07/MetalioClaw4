@@ -963,8 +963,9 @@ void PrefetchFirstPlayUrl() {
         s_playing || s_preparing_play.load(std::memory_order_acquire)) {
         return;
     }
-    // 前 3 集都先取地址（串行）：点第 2、3 集时省掉 2~3 秒地址请求。
-    constexpr size_t kPrefetchCount = 1;
+    // 前 3 集都先取地址（串行）：点第 2、3 集时省掉 1~3 秒 /play 请求；
+    // 点击会立刻取消剩余预取，不会和播放抢链路。
+    constexpr size_t kPrefetchCount = 3;
     auto* arg = new PrefetchTaskArg{};
     arg->session = CurrentSession();
     arg->generation =
