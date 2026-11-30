@@ -383,15 +383,10 @@ void PostFetch(FetchResult* result) {
                 }
                 s_tasks = std::move(resolved->tasks);
                 BuildList();
-                if (s_tasks.empty()) {
-                    // 空列表时把请求摘要打在页面上，现场不用看串口也能判断。
-                    const std::string debug = MathClient::LastDebug();
-                    SetListStatus(debug.empty()
-                                      ? I18n::T("今天还没有数学讲题任务")
-                                      : debug.c_str());
-                } else {
-                    SetListStatus("");
-                }
+                // 页面只显示中文；原始响应摘要只进日志，不给学生看。
+                SetListStatus(s_tasks.empty()
+                                  ? I18n::T("今天还没有数学讲题任务")
+                                  : "");
             },
             result) != LV_RESULT_OK) {
         s_fetch_busy.store(false, std::memory_order_release);
