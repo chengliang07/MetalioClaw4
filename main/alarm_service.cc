@@ -176,7 +176,8 @@ void AlarmService::Save() const {
             settings.EraseKey(key);
         }
     }
-    Settings::Flush(800);
+    // 不在这里同步 Flush：Settings 的写操作本身就投递到后台队列，
+    // 在 MCP 工具回调（协议任务、栈小且内存紧张）里同步等落盘很容易出问题。
 }
 
 bool AlarmService::ComputeDailyNext(int hour, int minute, int64_t* out_epoch) {

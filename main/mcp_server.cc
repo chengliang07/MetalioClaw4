@@ -173,10 +173,9 @@ void McpServer::AddCommonTools() {
             if (id < 0) {
                 return std::string("\u8bbe\u7f6e\u5931\u8d25\uff08\u53c2\u6570\u4e0d\u5bf9\u6216\u5df2\u6ee1 8 \u4e2a\uff09\u3002");
             }
-            char buf[160];
-            std::snprintf(buf, sizeof(buf),
-                          "\u5df2\u5b9a\u597d\uff08#%d\uff09\u3002\u73b0\u5728\u662f\u8fd9\u4e2a\u72b6\u6001\uff1a%s",
-                          id, svc.Describe().c_str());
+            // 返回短字符串即可：工具回调跑在协议任务上，栈小、会话中内存也紧张
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "\u5df2\u5b9a\u597d\u95f9\u949f #%d\u3002", id);
             return std::string(buf);
         });
 
