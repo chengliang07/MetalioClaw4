@@ -150,6 +150,8 @@ lv_obj_t* s_user_row = nullptr;
 // 每“真正新开一句”自增一次；UI 只按 turn id 决定新建还是更新用户气泡。
 // 这样不再依赖清指针/布尔标记，VAD 重复触发也不会多出气泡。
 std::atomic<uint32_t> s_turn_seq{0};
+// 进页面后是否已经让 AI 打过招呼（每次进页面只打一次）
+std::atomic<bool> s_greeted{false};
 std::atomic<uint32_t> s_last_speech_ms{0};
 uint32_t s_ui_turn = 0;  // UI 线程：当前已建用户气泡属于哪一轮
 lv_obj_t* s_chat = nullptr;
@@ -1131,7 +1133,24 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         s_drop_incoming_audio.store(false, std::memory_order_release);
         s_response_done_pending.store(false, std::memory_order_release);
         s_user_transcript_closed.store(false, std::memory_order_release);
+        // 进入后先由 AI 打招呼：relay 收到 response.create 会用后台配置的
+        // greeting 触发一次回答，不用等用户先开口。
+        if (!s_greeted.exchange(true, std::memory_order_acq_rel)) {
+            send_ws_json("{\"type\":\"response.create\"}");
+        }
         post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+    } else if (std::strcmp(type, "relay.speech_started") == 0) {
+        // 用户开口：在这里分配 turn id。转写增量常常早于 speech_stopped，
+        // 用开口时刻分配，同一句的增量/整句才会落在同一个 id 上。
+        const uint32_t now_speech = now_ms();
+        const uint32_t last_speech =
+            s_last_speech_ms.load(std::memory_order_acquire);
+        if (last_speech == 0 || now_speech - last_speech >= 400) {
+            s_last_speech_ms.store(now_speech, std::memory_order_release);
+            s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
+            ESP_LOGI(TAG, "speech_started -> turn %u",
+                     (unsigned)s_turn_seq.load(std::memory_order_acquire));
+        }
     } else if (std::strcmp(type, "relay.speech_stopped") == 0) {
         s_mic_enabled.store(false, std::memory_order_release);
 #if ORAL_TRACE
@@ -1147,21 +1166,17 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_last_audio_ms.store(now, std::memory_order_relaxed);
             s_rstart_ms.store(now, std::memory_order_relaxed);
         }
-        // VAD 会对同一句话抖出多次 speech_stopped：400ms 内的重复直接忽略，
-        // 否则同一句会被分配多个 turn id，屏幕上就出现两条、三条同样的字幕。
+        // turn id 正常在 speech_started 分配；这里只是兜底（上游没给 started
+        // 事件时），且 400ms 内的抖动不再重复分配。
         {
             const uint32_t now_speech = now_ms();
             const uint32_t last_speech =
                 s_last_speech_ms.load(std::memory_order_acquire);
-            if (last_speech != 0 && now_speech - last_speech < 400) {
-                s_user_pending_ms.store(now_speech, std::memory_order_release);
-                return;
+            if (last_speech == 0 || now_speech - last_speech >= 400) {
+                s_last_speech_ms.store(now_speech, std::memory_order_release);
+                s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
             }
-            s_last_speech_ms.store(now_speech, std::memory_order_release);
-            s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
         }
-        // 新的一轮：分配新的 turn id，后面的文本都会带着它。UI 侧靠 id
-        // 决定“更新这一条”还是“新建一条”，不再依赖清指针/布尔状态。
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
         if (!s_user_pending.exchange(true, std::memory_order_acq_rel)) {
             post_ui(session, State::Answering, "思考中…", BubbleRole::User,
@@ -1778,6 +1793,7 @@ void start_session() {
     }
     s_start_retries.store(0, std::memory_order_release);
     s_waiting_wake.store(false, std::memory_order_release);
+    s_greeted.store(false, std::memory_order_release);
     s_state.store(State::Connecting, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_stop_requested.store(false, std::memory_order_release);
@@ -1926,6 +1942,7 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     PwrKey_SetShortPressHandler("oral", Interrupt);
     s_return_screen = return_screen;
     s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_greeted.store(false, std::memory_order_release);
     s_state.store(State::Connecting, std::memory_order_release);
     s_stop_requested.store(false, std::memory_order_release);
     s_reconnect_requested.store(false, std::memory_order_release);
