@@ -129,11 +129,16 @@ if (-not $ok) { Fail 'flash failed (check USB / power cycle the device)' }
 
 # 6) Push.
 Set-Location $root
+# git writes progress to stderr; with ErrorActionPreference=Stop that aborts the
+# script even when the push actually succeeded, so relax it for these calls.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 for ($i = 1; $i -le 3; $i++) {
     git -c core.sshCommand="$env:GIT_SSH_COMMAND" push ssh-ci HEAD:refs/heads/main 2>&1 | Out-Host
     if ($LASTEXITCODE -eq 0) { break }
     Start-Sleep -Seconds 3
 }
+$ErrorActionPreference = $prevEap
 
 Write-Host ("[flash-all] done, firmware = {0}" -f (git rev-parse --short HEAD)) -ForegroundColor Green
 if ($merged.Count -gt 0) {
