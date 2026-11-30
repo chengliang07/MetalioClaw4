@@ -186,6 +186,8 @@ private:
 
     bool wake_word_initialized_ = false;
     bool wake_word_init_pending_ = false;
+    // 初始化期间收到过“开启检测”请求：初始化完成后要自动补 Start
+    bool wake_word_enable_requested_ = false;
     bool audio_processor_initialized_ = false;
     bool device_aec_enabled_ = false;  // 偏好；等语音处理器创建后再落到 AFE
     bool voice_detected_ = false;

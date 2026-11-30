@@ -106,6 +106,22 @@ lv_obj_t* s_alarm_card = nullptr;
 lv_timer_t* s_alarm_card_timer = nullptr;
 lv_obj_t* s_alarm_indicator = nullptr;
 
+void HideCardNow() {
+    if (s_alarm_card_timer != nullptr) {
+        lv_timer_delete(s_alarm_card_timer);
+        s_alarm_card_timer = nullptr;
+    }
+    if (s_alarm_card != nullptr) {
+        lv_obj_delete(s_alarm_card);
+        s_alarm_card = nullptr;
+    }
+}
+
+void OnCardClicked(lv_event_t* /*e*/) {
+    // 点一下就关掉，不用等 15 秒
+    HideCardNow();
+}
+
 void CardDeleteTimer(lv_timer_t* timer) {
     s_alarm_card_timer = nullptr;
     if (s_alarm_card != nullptr) {
@@ -148,6 +164,8 @@ void ShowCardAsync(void* arg) {
     lv_obj_set_style_text_font(lbl, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_center(lbl);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(card, OnCardClicked, LV_EVENT_CLICKED, nullptr);
     s_alarm_card = card;
     s_alarm_card_timer = lv_timer_create(CardDeleteTimer, 15000, nullptr);
     lv_timer_set_repeat_count(s_alarm_card_timer, 1);
@@ -175,7 +193,8 @@ void UpdateIndicatorAsync(void* arg) {
                                     LV_PART_MAIN);
         lv_obj_set_style_text_font(s_alarm_indicator, &font_puhui_20_4,
                                    LV_PART_MAIN);
-        lv_obj_align(s_alarm_indicator, LV_ALIGN_TOP_MID, 0, 6);
+        // 右上角“蛋”按钮在 (620,0) 96x96，闹钟图标放在它左侧
+        lv_obj_align(s_alarm_indicator, LV_ALIGN_TOP_RIGHT, -118, 26);
     }
     lv_label_set_text(s_alarm_indicator, buf);
 }

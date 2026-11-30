@@ -645,6 +645,7 @@ void AudioService::EnableWakeWordDetection(bool enable) {
     ESP_LOGI(TAG, "%s wake word detection (initialized=%d)",
              enable ? "Enabling" : "Disabling", wake_word_initialized_ ? 1 : 0);
     if (enable) {
+        wake_word_enable_requested_ = true;
         if (!wake_word_initialized_) {
             // 初始化要加载模型（耗时且占用大），绝不能在界面线程同步做：
             // 否则界面直接冻住；失败还会让语音 UI 立刻回退（页面被卸载）。
@@ -661,9 +662,12 @@ void AudioService::EnableWakeWordDetection(bool enable) {
                                                               self->models_list_);
                             if (ok) {
                                 self->wake_word_initialized_ = true;
-                                self->wake_word_->Start();
-                                xEventGroupSetBits(self->event_group_,
-                                                   AS_EVENT_WAKE_WORD_RUNNING);
+                                // 初始化期间可能收到过“开启检测”请求，这里补上 Start
+                                if (self->wake_word_enable_requested_) {
+                                    self->wake_word_->Start();
+                                    xEventGroupSetBits(self->event_group_,
+                                                       AS_EVENT_WAKE_WORD_RUNNING);
+                                }
                             }
                         }
                         self->wake_word_init_pending_ = false;
@@ -677,6 +681,7 @@ void AudioService::EnableWakeWordDetection(bool enable) {
         wake_word_->Start();
         xEventGroupSetBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
     } else {
+        wake_word_enable_requested_ = false;
         // 会话内软停：停 Feed + disable_wakenet，保留 AFE（Listening↔Idle 频繁切换）。
         // 回桌面必须再调 ReleaseWakeWordEngine() 真正 destroy。
         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
