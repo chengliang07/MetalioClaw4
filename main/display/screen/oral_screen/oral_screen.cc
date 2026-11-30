@@ -147,7 +147,7 @@ lv_obj_t* s_user_text_bubble = nullptr;
 lv_obj_t* s_user_row = nullptr;
 // 本轮用户气泡是否已经建好。为 false 时来文本就新建一条，为 true 就原地更新。
 // 用它取代“清指针”的判断，避免同一句被建两次。
-bool s_user_turn_open = false;
+std::atomic<bool> s_user_turn_open{false};
 lv_obj_t* s_chat = nullptr;
 // 状态胶囊：容器 + 发光圆点，颜色跟 State 走。
 lv_obj_t* s_status_pill = nullptr;
@@ -568,7 +568,7 @@ bool post_ui(uint32_t session, State state, const char* status,
             if (item->reset_user) {
                 // 只标记“新的一轮”，不清指针：清空后同一句的 done 会再建一条，
                 // 屏幕上就是两条一样的字幕；随后一条被过期回收，看着像“合并”。
-                s_user_turn_open = false;
+                s_user_turn_open.store(false, std::memory_order_release);
             }
             // 用户气泡先占位（"…"）再回填：新模型的 ASR 转写比 response.start
             // 晚到，先建 Assistant 气泡会导致 AI 气泡跑到用户前面。
@@ -598,7 +598,8 @@ bool post_ui(uint32_t session, State state, const char* status,
                     }
                     return;
                 }
-                if (s_user_text_label != nullptr && s_user_turn_open) {
+                if (s_user_text_label != nullptr &&
+                    s_user_turn_open.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     s_user_text = item->append;
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
@@ -624,13 +625,18 @@ bool post_ui(uint32_t session, State state, const char* status,
                 // 旧逻辑会把最后整句直接丢掉（屏幕上少一句）。补一条独立
                 // 气泡，比吞掉整句好。
                 if (!item->close_assistant) return;
+                // 别丢掉已经累积的回答：把它并进这一批，否则新气泡里只剩
+                // 最后一小段，屏幕上就是“AI 字幕不完整”。
+                {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    if (!s_answer.empty()) {
+                        item->append = s_answer + item->append;
+                        s_answer.clear();
+                    }
+                }
                 s_text = nullptr;
                 s_text_bubble = nullptr;
                 s_assistant_row = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(s_text_mutex);
-                    s_answer.clear();
-                }
             }
             if (item->append.empty() || s_chat == nullptr) return;
             if (item->append_user && item->role == BubbleRole::User &&
@@ -817,7 +823,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_user_text_label = label;
                 s_user_text_bubble = bubble;
                 s_user_row = row;
-                s_user_turn_open = true;
+                s_user_turn_open.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_user_text = item->append;
                 ESP_LOGI(TAG, "user bubble created %u bytes",
@@ -1155,6 +1161,13 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_last_audio_ms.store(now, std::memory_order_relaxed);
             s_rstart_ms.store(now, std::memory_order_relaxed);
         }
+        // VAD 会对同一句话抖出多次 speech_stopped。本轮气泡已经在显示时
+        // 直接忽略后面的，否则会把 turn_open 又置回 false、再建一条占位，
+        // done 到来时就多出一条重复字幕。
+        if (s_user_turn_open.load(std::memory_order_acquire)) {
+            s_user_pending_ms.store(now_ms(), std::memory_order_release);
+            return;
+        }
         // 每开口一次就另起一条用户气泡：先把上一条“封口”（只清指针，
         // 不删气泡），再建占位。只靠 response.done 清指针时，一旦那条事件
         // 顺序不对或没到，后续转写就会一直回填到上一条气泡里 —— 表现为
@@ -1221,11 +1234,10 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             }
             s_user_streamed.store(false, std::memory_order_release);
         } else if (s_user_streamed.exchange(false, std::memory_order_acq_rel)) {
-            // 已经按增量建过气泡，done 只更新状态。
-            // 不能再带 reset_user：异步投递会落在下一句气泡建好之后清指针，
-            // 后面 replace 找不到气泡又新建一条 —— 就是“同一句出现两次”。
+            // 一轮结束：关掉本轮标记，下一句才会新建气泡。
+            // reset_user 现在只清标记、不清指针，不会再有重复气泡。
             post_ui(session, State::Answering, "思考中…",
-                    BubbleRole::Assistant, nullptr, false, false, false, false);
+                    BubbleRole::Assistant, nullptr, false, false, false, true);
         } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
                    text->valuestring[0] != '\0') {
             post_ui(session, State::Answering, "思考中…", BubbleRole::User, text->valuestring);
