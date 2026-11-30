@@ -1219,23 +1219,30 @@ void PodcastStartTask(void* arg) {
     const uint32_t generation = play_arg->generation;
     bool ready = false;
     TimingLog(generation, "start_task_wait");
-    // 判据是"旧播放器已从全局摘除"（Detach 已把 s_player 置空），不在这里等
-    // 后台 stop 收尾：stop 最坏会卡到一次 HTTP 读超时，等它就是"点一下十几秒"。
-    // 内存重叠由下面建流前的内存护栏兜底。
-    for (int i = 0; i < 2000; ++i) {
+    // 等旧播放器彻底 stop 完（pending 清空）再建新管线，但最多等 1 秒：
+    // 旧 stop 最坏会卡到一次 HTTP 读超时，全等就是"点一下十几秒"。
+    // 不能只判 s_player 为空——预开流被弃用时旧管线还在拆，重叠建流会卡在
+    // codec/管线锁上（实测第二次点播停在 io_ready 再也不返回）。
+    for (int i = 0; i < 200; ++i) {
         if (generation != s_generation.load(std::memory_order_acquire)) {
             delete play_arg;
             DeleteCurrentPsramTask();
             return;
         }
         {
+            std::lock_guard<std::mutex> life_lock(s_lifecycle_mutex);
             std::lock_guard<std::mutex> lock(s_player_mutex);
-            if (s_player == nullptr) {
+            if (s_player == nullptr && s_pending_stop_player == nullptr) {
                 ready = true;
                 break;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!ready) {
+        // 超时就带着重叠继续：宁可多占一块缓冲，也不能让用户彻底播不出来。
+        ready = true;
+        ESP_LOGW(TAG, "start while old stop pending (>1s)");
     }
     TimingLog(generation, ready ? "start_task_ready" : "start_task_timeout");
     bool started = false;

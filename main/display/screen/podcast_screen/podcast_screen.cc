@@ -800,6 +800,7 @@ void BeginPlayAt(size_t index) {
                                                   1000));
                         result->duration_seconds = play.duration_seconds;
                     } else {
+                        ESP_LOGW(TAG, "prepared miss, fallback to start");
                         PodcastPlayer::Stop();
                         if (!PodcastPlayer::Start(play.url, error,
                                                   result->click_us)) {
