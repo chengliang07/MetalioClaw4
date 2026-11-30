@@ -176,17 +176,7 @@ uint32_t s_reply_until_ms = 0;
 // “加载中…”只在开局几秒内显示，请求卡住也不会一直挂着。
 uint32_t s_loading_until_ms = 0;
 
-// 进页面随机抽一句开场白（先只上字幕，语音等方案定下来再接）。
-constexpr const char* kOpenerLines[] = {
-    "你回来啦，今天想先聊哪一科？",
-    "我在等你呢，有什么难题要讲给我听？",
-    "今天也一起加油，我陪着你。",
-    "我刚睡了一小觉，正好你来找我。",
-    "嘿，今天的计划想好了吗？",
-};
-constexpr size_t kOpenerCount = sizeof(kOpenerLines) / sizeof(kOpenerLines[0]);
-size_t s_opener_index = 0;
-uint32_t s_opener_ms = 0;
+
 
 // 语音对话：与聊天页/数字人页共用 Application 的唤醒词、协议与 TTS 播放链路，
 // 宠物页只负责字幕和表情。状态由 LVGL 定时器轮询，跨线程不碰 LVGL。
@@ -840,13 +830,6 @@ void UpdateBubble() {
         }
         s_bubble_reply = false;
     }
-    // 进页面的随机开场白：只在开头几秒抢占，之后交回常规文案。
-    if (s_opener_ms != 0 &&
-        static_cast<int32_t>(lv_tick_get() - s_opener_ms) < 0) {
-        SetSubtitle(I18n::T(kOpenerLines[s_opener_index]), kColorText);
-        return;
-    }
-    s_opener_ms = 0;
     // 加载提示有时间上限，避免接口卡住时一直停在“加载中”。
     if (s_loading_until_ms != 0 &&
         static_cast<int32_t>(lv_tick_get() - s_loading_until_ms) < 0) {
@@ -1898,8 +1881,6 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_has_transient = false;
         s_has_pending_reaction = false;
         s_loading_until_ms = 0;
-        s_opener_index = esp_random() % kOpenerCount;
-        s_opener_ms = lv_tick_get() + 4000;
         StartIdleTimer();
         if (s_has_state) {
             SetState(s_state);
