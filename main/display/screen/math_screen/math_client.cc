@@ -228,35 +228,63 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
     if (!LoadDeviceToken(token, error)) {
         return false;
     }
+
+    // 拉一次列表；返回解析出的条数，-1 表示请求失败。
+    auto fetchOnce = [&](const std::string& path, std::string& out_error) -> int {
+        std::string body;
+        int status = 0;
+        if (!HttpRequest("GET", path, token, nullptr, "", body, status,
+                         out_error)) {
+            ESP_LOGW(TAG, "GET %s failed: %s", path.c_str(),
+                     out_error.c_str());
+            return -1;
+        }
+        ESP_LOGI(TAG, "GET %s -> %d bytes: %.160s", path.c_str(),
+                 static_cast<int>(body.size()), body.c_str());
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            out_error = "数学任务格式错误";
+            return -1;
+        }
+        tasks.clear();
+        const cJSON* list = cJSON_GetObjectItem(root, "tasks");
+        if (!cJSON_IsArray(list)) {
+            list = cJSON_GetObjectItem(root, "data");
+        }
+        if (cJSON_IsArray(list)) {
+            const int count = cJSON_GetArraySize(list);
+            for (int i = 0; i < count; ++i) {
+                ParseTask(cJSON_GetArrayItem(list, i), tasks);
+            }
+        }
+        cJSON_Delete(root);
+        return static_cast<int>(tasks.size());
+    };
+
     std::string path = "/api/device/v1/math/tasks";
     if (!date.empty()) {
         path += "?date=" + UrlEncode(date);
     }
-    std::string body;
-    int status = 0;
-    if (!HttpRequest("GET", path, token, nullptr, "", body, status, error)) {
-        ESP_LOGW(TAG, "fetch failed: %s", error.c_str());
+    int count = fetchOnce(path, error);
+    if (count < 0) {
         return false;
     }
-    cJSON* root = cJSON_Parse(body.c_str());
-    if (root == nullptr) {
-        error = "数学任务格式错误";
-        return false;
-    }
-    tasks.clear();
-    const cJSON* list = cJSON_GetObjectItem(root, "tasks");
-    if (!cJSON_IsArray(list)) {
-        list = cJSON_GetObjectItem(root, "data");
-    }
-    if (cJSON_IsArray(list)) {
-        const int count = cJSON_GetArraySize(list);
-        for (int i = 0; i < count; ++i) {
-            ParseTask(cJSON_GetArrayItem(list, i), tasks);
+    // 当天没任务时再不带日期拉一次：后台可能按自己的日期/周期给数据，
+    // 避免老师已推送但设备这天查不到。
+    if (count == 0 && !date.empty()) {
+        ESP_LOGW(TAG, "no tasks for %s, retry without date filter",
+                 date.c_str());
+        std::string retry_error;
+        const int retry_count =
+            fetchOnce("/api/device/v1/math/tasks", retry_error);
+        if (retry_count < 0) {
+            ESP_LOGW(TAG, "retry without date failed: %s",
+                     retry_error.c_str());
+        } else {
+            count = retry_count;
         }
     }
-    cJSON_Delete(root);
-    ESP_LOGI(TAG, "fetched %u math tasks",
-             static_cast<unsigned>(tasks.size()));
+    ESP_LOGI(TAG, "fetched %d math tasks", count);
     return true;
 }
 
