@@ -151,7 +151,9 @@ void McpServer::AddCommonTools() {
             Property("label", kPropertyTypeString)
         }),
         [](const PropertyList& properties) -> ReturnValue {
+            ESP_LOGI("AlarmTool", "A1 enter");
             auto& svc = AlarmService::Get();
+            ESP_LOGI("AlarmTool", "A2 synced=%d", svc.TimeSynced() ? 1 : 0);
             if (!svc.TimeSynced()) {
                 return std::string("\u8bbe\u5907\u8fd8\u6ca1\u5bf9\u65f6\uff08\u521a\u5f00\u673a\u6216\u65ad\u7f51\uff09\uff0c\u7a0d\u540e\u518d\u8bd5\u3002");
             }
@@ -163,8 +165,12 @@ void McpServer::AddCommonTools() {
             int hour = 0;
             int minute = 0;
             bool daily = false;
+            ESP_LOGI("AlarmTool", "A3 parsed min=%d hour=%d label_len=%u", minutes,
+                     hour, (unsigned)label.size());
             if (TryGet(properties, "minutes", &minutes)) {
+                ESP_LOGI("AlarmTool", "A4 call SetAfterMinutes(%d)", minutes);
                 id = svc.SetAfterMinutes(minutes, label, &at);
+                ESP_LOGI("AlarmTool", "A5 SetAfterMinutes -> id=%d", id);
             } else if (TryGet(properties, "hour", &hour)) {
                 TryGet(properties, "minute", &minute);
                 TryGet(properties, "daily", &daily);
