@@ -167,6 +167,11 @@ sock.on("data", (chunk) => {
           sock.destroy();
         }, 1300);
       }
+      if (obj.type === "relay.ready" && process.argv.includes("--greet") && !said) {
+        said = true;
+        sock.write(frameText(JSON.stringify({ type: "response.create", instructions: "Greet the student with one short English sentence." })));
+        console.log("-- sent response.create (greeting)");
+      }
       if (obj.type === "relay.ready" && inWavPath && !fed) {
         fed = true;
         const fs = require("fs");
