@@ -92,6 +92,95 @@ void AlarmFireTask(void* arg) {
 }
 }  // namespace
 
+
+// ---- 跨页面 UI：提醒卡片 + "已设闹钟"小图标 ----
+// 必须画在 lv_layer_top 上：任何页面都能看到，不依赖当前页是否有通知栏。
+// 所有 LVGL 操作都通过 lv_async_call 回到 LVGL 线程执行。
+#include <lvgl.h>
+
+LV_FONT_DECLARE(font_puhui_20_4);
+LV_FONT_DECLARE(font_puhui_30_4);
+
+namespace {
+lv_obj_t* s_alarm_card = nullptr;
+lv_timer_t* s_alarm_card_timer = nullptr;
+lv_obj_t* s_alarm_indicator = nullptr;
+
+void CardDeleteTimer(lv_timer_t* timer) {
+    s_alarm_card_timer = nullptr;
+    if (s_alarm_card != nullptr) {
+        lv_obj_delete(s_alarm_card);
+        s_alarm_card = nullptr;
+    }
+    lv_timer_delete(timer);
+}
+
+void ShowCardAsync(void* arg) {
+    auto* text = static_cast<std::string*>(arg);
+    if (text == nullptr) {
+        return;
+    }
+    if (s_alarm_card != nullptr) {
+        lv_obj_delete(s_alarm_card);
+        s_alarm_card = nullptr;
+    }
+    if (s_alarm_card_timer != nullptr) {
+        lv_timer_delete(s_alarm_card_timer);
+        s_alarm_card_timer = nullptr;
+    }
+    lv_obj_t* top = lv_layer_top();
+    if (top == nullptr) {
+        delete text;
+        return;
+    }
+    lv_obj_t* card = lv_obj_create(top);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(card, 520, 180);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x1F2937), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 24, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 3, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(0xF59E0B), LV_PART_MAIN);
+    lv_obj_t* lbl = lv_label_create(card);
+    lv_label_set_text(lbl, text->c_str());
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(lbl, &font_puhui_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_center(lbl);
+    s_alarm_card = card;
+    s_alarm_card_timer = lv_timer_create(CardDeleteTimer, 15000, nullptr);
+    lv_timer_set_repeat_count(s_alarm_card_timer, 1);
+    delete text;
+}
+
+void UpdateIndicatorAsync(void* arg) {
+    const int count = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    lv_obj_t* top = lv_layer_top();
+    if (top == nullptr) {
+        return;
+    }
+    if (count <= 0) {
+        if (s_alarm_indicator != nullptr) {
+            lv_obj_delete(s_alarm_indicator);
+            s_alarm_indicator = nullptr;
+        }
+        return;
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "⏰ %d", count);
+    if (s_alarm_indicator == nullptr) {
+        s_alarm_indicator = lv_label_create(top);
+        lv_obj_set_style_text_color(s_alarm_indicator, lv_color_hex(0xF59E0B),
+                                    LV_PART_MAIN);
+        lv_obj_set_style_text_font(s_alarm_indicator, &font_puhui_20_4,
+                                   LV_PART_MAIN);
+        lv_obj_align(s_alarm_indicator, LV_ALIGN_TOP_MID, 0, 6);
+    }
+    lv_label_set_text(s_alarm_indicator, buf);
+}
+}  // namespace
+
 AlarmService& AlarmService::Get() {
     static AlarmService instance;
     return instance;
@@ -148,6 +237,21 @@ void AlarmService::Start() {
         esp_timer_start_periodic(timer, 1000 * 1000);  // 1s
         ESP_LOGI(TAG, "alarm tick started, %u alarm(s) loaded",
                  static_cast<unsigned>(alarms_.size()));
+    }
+
+    // 开机时若已有闹钟，等 LVGL 就绪后显示小图标
+    if (!alarms_.empty()) {
+        const int count = static_cast<int>(alarms_.size());
+        xTaskCreate(
+            [](void* arg) {
+                vTaskDelay(pdMS_TO_TICKS(6000));
+                lv_async_call(UpdateIndicatorAsync,
+                              reinterpret_cast<void*>(static_cast<intptr_t>(
+                                  reinterpret_cast<intptr_t>(arg))));
+                vTaskDelete(nullptr);
+            },
+            "alarm_icon", 2048, reinterpret_cast<void*>(static_cast<intptr_t>(count)),
+            3, nullptr);
     }
 }
 
@@ -214,6 +318,10 @@ void AlarmService::Save() const {
             settings.EraseKey(key);
         }
     }
+    // 刷新"已设闹钟"小图标（数量变化时）
+    lv_async_call(UpdateIndicatorAsync,
+                  reinterpret_cast<void*>(static_cast<intptr_t>(alarms_.size())));
+
     // 不在这里同步 Flush：Settings 的写操作本身就投递到后台队列，
     // 在 MCP 工具回调（协议任务、栈小且内存紧张）里同步等落盘很容易出问题。
 }
@@ -384,12 +492,8 @@ void AlarmService::Tick() {
 
 void AlarmService::FireNow(const std::string& label) {
     // 屏幕卡片：不依赖具体页面，当前页面顶部通知即可
-    auto display = Board::GetInstance().GetDisplay();
-    if (display != nullptr) {
-        std::string text = "⏰ " + label;
-        display->ShowNotification(text, 15000);
-        display->SetChatMessage("assistant", text.c_str());
-    }
+    // 顶层浮层：任何页面都能看到（ShowNotification 只在部分页面有效）
+    lv_async_call(ShowCardAsync, new std::string("⏰ " + label));
 
     auto codec = Board::GetInstance().GetAudioCodec();
     ESP_LOGI(TAG, "fire audio: codec=%d enabled=%d volume=%d",
@@ -405,11 +509,11 @@ void AlarmService::FireNow(const std::string& label) {
 
     // 连续 3 次提示音：单次太短容易被忽略
     auto& audio = Application::GetInstance().GetAudioService();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 5; ++i) {
         audio.PlaySound(Lang::Sounds::OGG_EXCLAMATION);
-        vTaskDelay(pdMS_TO_TICKS(700));
+        vTaskDelay(pdMS_TO_TICKS(600));
     }
-    ESP_LOGI(TAG, "fire audio: played 3 beeps");
+    ESP_LOGI(TAG, "fire audio: played 5 beeps");
 
     if (codec != nullptr && saved_volume >= 0 && saved_volume < 40) {
         codec->SetOutputVolume(saved_volume);
