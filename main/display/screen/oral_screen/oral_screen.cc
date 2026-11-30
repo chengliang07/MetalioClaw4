@@ -1433,7 +1433,18 @@ void handle_json(const char* data, size_t len, uint32_t session) {
 
 bool connect_websocket(uint32_t session, std::string& error) {
     Settings settings("oral", false);
-    const std::string relay_url = settings.GetString("relay_url", kRelayUrl);
+    std::string relay_url = settings.GetString("relay_url", kRelayUrl);
+    // 后台要按学生归集口语记录：连接时带上设备令牌。
+    // 参数名用 dt —— 现有 ?token= 是中继的调试 probe token，会 401。
+    {
+        Settings device_settings("podcast", false);
+        const std::string device_token =
+            device_settings.GetString("device_token", "");
+        if (!device_token.empty()) {
+            relay_url += relay_url.find('?') == std::string::npos ? '?' : '&';
+            relay_url += "dt=" + device_token;
+        }
+    }
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         error = "网络未就绪";
