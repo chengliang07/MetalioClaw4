@@ -10,7 +10,7 @@
 // 接口契约（沿用设备令牌）：
 //   GET    {api_base}/api/device/v1/plan/tasks?period=day|week&date=YYYY-MM-DD
 //          -> {"tasks":[{id,text,done,date,period}]}
-//   POST   {api_base}/api/device/v1/plan/ingest     Content-Type: audio/wav
+//   POST   {api_base}/api/device/v1/plan/ingest?period=day|week&date=YYYY-MM-DD
 //          -> {"tasks":[...]}   （云端把一段计划拆成多条待办）
 //   POST   {api_base}/api/device/v1/plan/tasks/{id}/check   {"done":true|false}
 //   DELETE {api_base}/api/device/v1/plan/tasks/{id}
@@ -21,7 +21,8 @@ public:
     static bool Fetch(const std::string& period, const std::string& date,
                       std::vector<PlanTask>& tasks, std::string& error);
     // 上传一段口述计划，成功时 out 里是拆解后的完整列表。
-    static bool Ingest(std::string wav, std::vector<PlanTask>& out,
+    static bool Ingest(const std::string& period, const std::string& date,
+                       std::string wav, std::vector<PlanTask>& out,
                        std::string& error);
     static bool SetDone(const std::string& id, bool done, std::string& error);
     static bool Remove(const std::string& id, std::string& error);

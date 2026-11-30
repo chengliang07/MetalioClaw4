@@ -237,7 +237,8 @@ bool PlanClient::Fetch(const std::string& period, const std::string& date,
     return true;
 }
 
-bool PlanClient::Ingest(std::string wav, std::vector<PlanTask>& out,
+bool PlanClient::Ingest(const std::string& period, const std::string& date,
+                        std::string wav, std::vector<PlanTask>& out,
                         std::string& error) {
     error.clear();
     if (wav.empty()) {
@@ -248,9 +249,14 @@ bool PlanClient::Ingest(std::string wav, std::vector<PlanTask>& out,
     if (!LoadDeviceToken(token, error)) {
         return false;
     }
+    std::string path = "/api/device/v1/plan/ingest?period=" +
+                       UrlEncode(period.empty() ? "day" : period);
+    if (!date.empty()) {
+        path += "&date=" + UrlEncode(date);
+    }
     std::string body;
     int status = 0;
-    if (!HttpRequest("POST", "/api/device/v1/plan/ingest", token, "audio/wav",
+    if (!HttpRequest("POST", path, token, "audio/wav",
                      std::move(wav), body, status, error, kUploadTimeoutMs)) {
         ESP_LOGW(TAG, "ingest failed: %s", error.c_str());
         return false;

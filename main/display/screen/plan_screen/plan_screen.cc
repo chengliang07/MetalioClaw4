@@ -613,6 +613,8 @@ struct UploadResult {
     std::string error;
     std::string id;
     std::string wav;
+    std::string period;
+    std::string date;
     std::vector<PlanTask> tasks;
     PlanTask task;
 };
@@ -670,12 +672,15 @@ void StartUpload() {
 
     auto* context = new UploadResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->period = s_period;
+    context->date = PlanClient::Today();
     context->wav = std::move(s_wav);
     s_wav.clear();
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<UploadResult*>(arg);
-                result->ok = PlanClient::Ingest(std::move(result->wav),
+                result->ok = PlanClient::Ingest(result->period, result->date,
+                                                std::move(result->wav),
                                                 result->tasks, result->error);
                 PostUpload(result);
                 vTaskDelete(nullptr);
