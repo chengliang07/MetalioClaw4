@@ -852,7 +852,8 @@ void Application::Start() {
                 if (strcmp(command->valuestring, "reboot") == 0) {
                     // Do a reboot if user requests a OTA update
                     Schedule([this]() {
-                        Reboot();
+                        // 服务器下发的 reboot 指令（可能是设备端配置里的待执行命令）
+                        Reboot("server_command_reboot");
                     });
                 } else {
                     ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
@@ -1196,10 +1197,10 @@ void Application::SetDeviceState(DeviceState state) {
 #endif
 }
 
-void Application::Reboot() {
+void Application::Reboot(const char* reason) {
     ESP_LOGI(TAG, "Rebooting...");
     ESP_LOGW(TAG, "REBOOT_REASON=application_reboot");
-    RebootReason::Set("application_reboot");
+    RebootReason::Set(reason != nullptr ? reason : "application_reboot");
     // 重启前关背光，避免过渡花屏/蓝屏；不写 NVS，下次启动仍按原亮度恢复。
     if (Backlight* bl = Board::GetInstance().GetBacklight()) {
         bl->SetBrightness(0, false);
@@ -1275,7 +1276,7 @@ bool Application::UpgradeFirmware(Ota& ota, const std::string& url) {
     display->SetChatMessage("system", "Upgrade successful, rebooting...");
 #endif
     vTaskDelay(pdMS_TO_TICKS(1000));
-    Reboot();
+    Reboot("ota_upgrade_done");
     return true;
 }
 

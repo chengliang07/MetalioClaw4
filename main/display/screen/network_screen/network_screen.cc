@@ -1285,11 +1285,12 @@ void open_connecting_popup(const std::string& ssid) {
 }
 
 void reboot_task(void* /*arg*/) {
+    // 配网完成后重启（进入正常联网流程）
     ESP_LOGI(TAG, "network config done -> Application::Reboot()");
     // 给 LVGL 一点点时间把 「正在重启…」 渲染出来
     vTaskDelay(pdMS_TO_TICKS(200));
     // 走 App 重启：先关背光再 esp_restart，避免过渡花屏
-    Application::GetInstance().Reboot();
+    Application::GetInstance().Reboot("wifi_config_done");
 }
 
 void restart_timer_cb(lv_timer_t* /*timer*/) {

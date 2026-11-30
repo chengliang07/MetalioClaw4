@@ -76,7 +76,7 @@ void DualNetworkBoard::SwitchNetworkType() {
     // NVS 写入是异步排队的，重启前必须确认落盘，否则网络类型可能没切换成功。
     Settings::Flush(1500);
     auto& app = Application::GetInstance();
-    app.Reboot();
+    app.Reboot("switch_network_type");
 }
 
  

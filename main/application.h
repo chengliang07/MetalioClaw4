@@ -56,7 +56,7 @@ public:
     void ToggleChatState();
     void StartListening();
     void StopListening();
-    void Reboot();
+    void Reboot(const char* reason = "application_reboot");
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(Ota& ota, const std::string& url = "");
     bool CanEnterSleepMode();

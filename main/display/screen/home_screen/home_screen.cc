@@ -865,7 +865,7 @@ void EspClawSwitchTask(void* /*arg*/) {
     }
 
     ESP_LOGW(TAG_HOME, "ESPClaw: boot -> %s, rebooting", ota1->label);
-    Application::GetInstance().Reboot();
+    Application::GetInstance().Reboot("espclaw_boot_partition");
     vTaskDelete(nullptr);
 }
 
@@ -2486,9 +2486,10 @@ void OnPwrShutdownClicked(lv_event_t* /*e*/) {
 }
 
 void OnPwrRebootClicked(lv_event_t* /*e*/) {
+    // 用户主动点电源菜单里的重启
     ESP_LOGW(TAG_HOME, "用户选择 [重启]：调用 Application::Reboot()");
     ClosePowerDialog();
-    Application::GetInstance().Reboot();
+    Application::GetInstance().Reboot("user_power_menu");
 }
 
 void OnPwrMaskClicked(lv_event_t* e) {

@@ -416,7 +416,7 @@ void C5OtaWorkerTask(void* /*arg*/) {
     PostC5OtaUi(C5OtaUiKind::Done, 100, I18n::T("更新成功，即将重启"));
     vTaskDelay(pdMS_TO_TICKS(1500));
     // 走 App 重启：先关背光再 esp_restart，避免过渡花屏
-    Application::GetInstance().Reboot();
+    Application::GetInstance().Reboot("c5_ota_done");
 }
 
 void OnC5UpdateClicked(lv_event_t* /*e*/) {
