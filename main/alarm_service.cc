@@ -396,13 +396,25 @@ void AlarmService::FireNow(const std::string& label) {
              codec != nullptr ? 1 : 0, codec != nullptr ? (codec->output_enabled() ? 1 : 0) : -1,
              codec != nullptr ? codec->output_volume() : -1);
 
-    // 连续 3 次提示音：单次太短容易被忽略；也避免音量很低时完全听不到
+    // 音量过低时临时提高，响完还原：用户把音量调到 0 时也要能听到闹钟
+    const int saved_volume = (codec != nullptr) ? codec->output_volume() : -1;
+    if (codec != nullptr && saved_volume < 40) {
+        codec->SetOutputVolume(60);
+        ESP_LOGI(TAG, "fire audio: volume %d -> 60", saved_volume);
+    }
+
+    // 连续 3 次提示音：单次太短容易被忽略
     auto& audio = Application::GetInstance().GetAudioService();
     for (int i = 0; i < 3; ++i) {
         audio.PlaySound(Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(700));
     }
     ESP_LOGI(TAG, "fire audio: played 3 beeps");
+
+    if (codec != nullptr && saved_volume >= 0 && saved_volume < 40) {
+        codec->SetOutputVolume(saved_volume);
+        ESP_LOGI(TAG, "fire audio: volume restored to %d", saved_volume);
+    }
 
     // 震动分三段，音量 0 或静音时也能感知
     xTaskCreate(VibrateTask, "alarm_vib", 3072, nullptr, 4, nullptr);
