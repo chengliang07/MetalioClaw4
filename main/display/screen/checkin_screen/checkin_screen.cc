@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,17 +21,19 @@ LV_FONT_DECLARE(font_puhui_30_4);
 namespace {
 
 constexpr const char* TAG = "CheckinScreen";
+
 constexpr int32_t kPanelSize = 720;
 constexpr uint32_t kColorBg = 0x0B1020;
 constexpr uint32_t kColorCard = 0x16203A;
-constexpr uint32_t kColorCardDone = 0x121A2E;
+constexpr uint32_t kColorCardDone = 0x132C2A;
 constexpr uint32_t kColorText = 0xF8FAFC;
 constexpr uint32_t kColorSubtle = 0x94A3B8;
-constexpr uint32_t kColorDone = 0x34D399;
 constexpr uint32_t kColorAccent = 0x60A5FA;
+constexpr uint32_t kColorDone = 0x34D399;
 
 struct Ui {
     lv_obj_t* screen = nullptr;
+    lv_obj_t* period = nullptr;
     lv_obj_t* list = nullptr;
     lv_obj_t* status = nullptr;
 };
@@ -40,6 +43,7 @@ struct FetchResult {
     bool ok = false;
     std::string error;
     std::vector<CheckinTask> tasks;
+    CheckinPeriod period;
 };
 
 struct CheckResult {
@@ -54,28 +58,20 @@ struct CheckResult {
 Ui s_ui;
 lv_obj_t* s_return_screen = nullptr;
 std::vector<CheckinTask> s_tasks;
+CheckinPeriod s_period;
 std::atomic<bool> s_active{false};
 std::atomic<bool> s_busy{false};
 std::atomic<uint32_t> s_session{0};
 
-const char* ModuleLabel(const std::string& module) {
-    if (module == "english") {
-        return I18n::T("英语");
-    }
-    if (module == "oral") {
-        return I18n::T("口语");
-    }
-    if (module == "podcast") {
-        return I18n::T("播客");
-    }
-    if (module == "pet") {
-        return I18n::T("宠物");
-    }
-    if (module == "math") {
-        return I18n::T("数学");
-    }
-    return module.empty() ? I18n::T("任务") : module.c_str();
-}
+void BuildRows();
+void StartFetch();
+void StartCheck(size_t index, bool done);
+
+void OnToggleClicked(lv_event_t* event);
+void OnBackClicked(lv_event_t* event);
+void OnRefreshClicked(lv_event_t* event);
+void OnScreenUnloaded(lv_event_t* event);
+void OnScreenDeleted(lv_event_t* event);
 
 void SetStatus(const char* text) {
     if (s_ui.status != nullptr) {
@@ -83,16 +79,42 @@ void SetStatus(const char* text) {
     }
 }
 
-void BuildRows();
+void SetPeriodText(const CheckinPeriod& period) {
+    if (s_ui.period == nullptr) {
+        return;
+    }
+    if (!period.valid) {
+        lv_label_set_text(s_ui.period, I18n::T("本周暂无打卡周期"));
+        return;
+    }
+    char buf[96];
+    if (!period.label.empty()) {
+        std::snprintf(buf, sizeof(buf), "%s", period.label.c_str());
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s ~ %s", period.start.c_str(),
+                      period.end.c_str());
+    }
+    lv_label_set_text(s_ui.period, buf);
+}
 
-void OnToggleClicked(lv_event_t* event);
-void OnRowClicked(lv_event_t* event);
-void OnBackClicked(lv_event_t* event);
-void OnRefreshClicked(lv_event_t* event);
-void StartFetch();
-void StartCheck(size_t index, bool done);
-void OnScreenUnloaded(lv_event_t* event);
-void OnScreenDeleted(lv_event_t* event);
+// 勾选后刷新进度文案：完成 x/y。
+void UpdateProgress() {
+    if (s_tasks.empty()) {
+        SetStatus(I18n::T("本周暂无打卡任务"));
+        return;
+    }
+    size_t done = 0;
+    for (const auto& task : s_tasks) {
+        if (task.done) {
+            ++done;
+        }
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s %u/%u", I18n::T("完成"),
+                  static_cast<unsigned>(done),
+                  static_cast<unsigned>(s_tasks.size()));
+    SetStatus(buf);
+}
 
 void StyleCheckCircle(lv_obj_t* circle, bool done) {
     if (done) {
@@ -115,41 +137,33 @@ void BuildRows() {
     lv_obj_clean(s_ui.list);
 
     if (s_tasks.empty()) {
-        // 空状态只写状态栏文案，不在 flex 列表里塞 align 出来的控件。
-        SetStatus(I18n::T("今天还没有打卡任务"));
+        // 空态只写状态栏文案，不在 flex 列表里放 align 控件。
+        SetStatus(I18n::T("本周暂无打卡任务"));
         return;
     }
 
     for (size_t i = 0; i < s_tasks.size(); ++i) {
         const CheckinTask& task = s_tasks[i];
-        lv_obj_t* card = lv_button_create(s_ui.list);
+        lv_obj_t* card = lv_obj_create(s_ui.list);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 648, 104);
+        lv_obj_set_size(card, 648, 96);
         lv_obj_set_style_bg_color(
             card, lv_color_hex(task.done ? kColorCardDone : kColorCard),
             LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(card, LV_OPA_20,
-                                LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF),
-                                  LV_PART_MAIN | LV_STATE_PRESSED);
         lv_obj_set_style_radius(card, 20, LV_PART_MAIN);
         lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
         lv_obj_set_style_border_color(card, lv_color_hex(0x233252),
                                       LV_PART_MAIN);
-        lv_obj_set_style_pad_all(card, 0, LV_PART_MAIN);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_event_cb(card, OnRowClicked, LV_EVENT_CLICKED,
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
 
-        // 勾选圈：单独一个按钮，点它只切完成状态，不跳转。
         lv_obj_t* circle = lv_button_create(card);
         lv_obj_remove_style_all(circle);
-        lv_obj_set_pos(circle, 22, 24);
+        lv_obj_set_pos(circle, 22, 20);
         lv_obj_set_size(circle, 56, 56);
         lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
         lv_obj_set_style_border_width(circle, 2, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(circle, 0, LV_PART_MAIN);
         StyleCheckCircle(circle, task.done);
         lv_obj_add_event_cb(circle, OnToggleClicked, LV_EVENT_CLICKED,
                             reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
@@ -164,37 +178,26 @@ void BuildRows() {
             lv_obj_center(dot);
         }
 
-        lv_obj_t* title = lv_label_create(card);
-        lv_label_set_text(title, task.title.c_str());
-        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(title, 98, 22);
-        lv_obj_set_size(title, 420, 30);
-        lv_obj_set_style_text_font(title, &font_puhui_20_4, LV_PART_MAIN);
+        lv_obj_t* text = lv_label_create(card);
+        lv_label_set_text(text, task.text.c_str());
+        lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_pos(text, 96, 32);
+        lv_obj_set_size(text, 480, 32);
+        lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
-            title, lv_color_hex(task.done ? kColorSubtle : kColorText),
+            text, lv_color_hex(task.done ? kColorSubtle : kColorText),
             LV_PART_MAIN);
-        lv_obj_remove_flag(title, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(text, LV_OBJ_FLAG_CLICKABLE);
 
-        char meta_buf[64];
-        const char* date =
-            task.date.empty() ? I18n::T("今天") : task.date.c_str();
-        std::snprintf(meta_buf, sizeof(meta_buf), "%s · %s", date,
-                      ModuleLabel(task.module));
-        lv_obj_t* meta = lv_label_create(card);
-        lv_label_set_text(meta, meta_buf);
-        lv_obj_set_pos(meta, 98, 60);
-        lv_obj_set_style_text_font(meta, &font_puhui_20_4, LV_PART_MAIN);
-        lv_obj_set_style_text_color(meta, lv_color_hex(kColorSubtle),
-                                    LV_PART_MAIN);
-        lv_obj_remove_flag(meta, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t* arrow = lv_label_create(card);
-        lv_label_set_text(arrow, ">");
-        lv_obj_set_style_text_font(arrow, &font_puhui_30_4, LV_PART_MAIN);
-        lv_obj_set_style_text_color(arrow, lv_color_hex(kColorAccent),
-                                    LV_PART_MAIN);
-        lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -20, 0);
-        lv_obj_remove_flag(arrow, LV_OBJ_FLAG_CLICKABLE);
+        if (task.done) {
+            lv_obj_t* tag = lv_label_create(card);
+            lv_label_set_text(tag, I18n::T("已完成"));
+            lv_obj_set_style_text_font(tag, &font_puhui_20_4, LV_PART_MAIN);
+            lv_obj_set_style_text_color(tag, lv_color_hex(kColorDone),
+                                        LV_PART_MAIN);
+            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -24, 0);
+            lv_obj_remove_flag(tag, LV_OBJ_FLAG_CLICKABLE);
+        }
     }
 }
 
@@ -213,8 +216,10 @@ void PostFetch(FetchResult* result) {
                     return;
                 }
                 s_tasks = std::move(resolved->tasks);
+                s_period = resolved->period;
+                SetPeriodText(s_period);
                 BuildRows();
-                SetStatus(s_tasks.empty() ? I18n::T("今天还没有打卡任务") : "");
+                UpdateProgress();
             },
             result) != LV_RESULT_OK) {
         s_busy.store(false, std::memory_order_release);
@@ -234,8 +239,9 @@ void StartFetch() {
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<FetchResult*>(arg);
-                std::string date = CheckinClient::Today();
+                const std::string date = CheckinClient::Today();
                 result->ok = CheckinClient::Fetch(date, result->tasks,
+                                                  result->period,
                                                   result->error);
                 PostFetch(result);
                 vTaskDelete(nullptr);
@@ -257,16 +263,17 @@ void PostCheck(CheckResult* result) {
                     return;
                 }
                 if (!resolved->ok) {
-                    // 写回失败：本地状态回滚，并提示一次。
+                    // 写回失败：回滚本地状态并刷新列表。
                     if (resolved->index < s_tasks.size() &&
                         s_tasks[resolved->index].id == resolved->id) {
                         s_tasks[resolved->index].done = !resolved->done;
                         BuildRows();
+                        UpdateProgress();
                     }
-                    SetStatus(resolved->error.c_str());
+                    SetStatus(I18n::T("保存失败，请重试"));
                     return;
                 }
-                SetStatus(I18n::T("已更新打卡"));
+                ESP_LOGI(TAG, "check saved: %s", resolved->id.c_str());
             },
             result) != LV_RESULT_OK) {
         delete result;
@@ -274,58 +281,46 @@ void PostCheck(CheckResult* result) {
 }
 
 void StartCheck(size_t index, bool done) {
+    if (index >= s_tasks.size()) {
+        return;
+    }
     auto* context = new CheckResult{};
     context->session = s_session.load(std::memory_order_relaxed);
     context->index = index;
+    context->id = s_tasks[index].id;
     context->done = done;
-    if (index < s_tasks.size()) {
-        context->id = s_tasks[index].id;
-    }
-    if (context->id.empty()) {
-        delete context;
-        return;
-    }
 
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<CheckResult*>(arg);
-                result->ok =
-                    CheckinClient::SetDone(result->id, result->done,
-                                           result->error);
+                result->ok = CheckinClient::SetDone(result->id, result->done,
+                                                    result->error);
                 PostCheck(result);
                 vTaskDelete(nullptr);
             },
             "checkin_mark", 6144, context, 4, nullptr) != pdPASS) {
         delete context;
-        SetStatus(I18n::T("打卡请求启动失败"));
+        if (index < s_tasks.size()) {
+            s_tasks[index].done = !done;
+            BuildRows();
+            UpdateProgress();
+        }
+        SetStatus(I18n::T("保存失败，请重试"));
     }
 }
 
 void OnToggleClicked(lv_event_t* event) {
-    const size_t index = reinterpret_cast<uintptr_t>(
-        lv_event_get_user_data(event));
+    const size_t index =
+        reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
     if (index >= s_tasks.size()) {
         return;
     }
+    // 先本地更新（乐观），再写回后台；失败会回滚。
     s_tasks[index].done = !s_tasks[index].done;
     const bool done = s_tasks[index].done;
     BuildRows();
+    UpdateProgress();
     StartCheck(index, done);
-}
-
-void OnRowClicked(lv_event_t* event) {
-    const size_t index = reinterpret_cast<uintptr_t>(
-        lv_event_get_user_data(event));
-    if (index >= s_tasks.size()) {
-        return;
-    }
-    // 点整行：直接去对应模块做这条任务。
-    const std::string module = s_tasks[index].module;
-    if (module.empty()) {
-        SetStatus(I18n::T("这条任务还没有绑定模块"));
-        return;
-    }
-    HomeScreen::RequestOpenModuleById(module.c_str());
 }
 
 void OnRefreshClicked(lv_event_t* /*event*/) {
@@ -352,6 +347,43 @@ void OnBackClicked(lv_event_t* /*event*/) {
     ReturnHome();
 }
 
+void OnScreenUnloaded(lv_event_t* event) {
+    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    if (target != s_ui.screen) {
+        return;
+    }
+    s_active.store(false, std::memory_order_release);
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_busy.store(false, std::memory_order_release);
+}
+
+void OnScreenDeleted(lv_event_t* event) {
+    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    if (target != s_ui.screen) {
+        return;
+    }
+    s_active.store(false, std::memory_order_release);
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_tasks.clear();
+    s_period = CheckinPeriod{};
+    s_ui = Ui{};
+}
+
+lv_obj_t* MakeHeaderButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
+                           int32_t h) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0xFFFFFF),
+                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_20, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    screen_swipe_back_ignore(btn, true);
+    return btn;
+}
+
 }  // namespace
 
 lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
@@ -367,16 +399,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     s_ui.screen = screen;
     s_return_screen = return_screen;
 
-    lv_obj_t* back = lv_button_create(screen);
-    lv_obj_remove_style_all(back);
-    lv_obj_set_size(back, 72, 72);
-    lv_obj_set_pos(back, 16, 20);
-    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(back, lv_color_hex(0xFFFFFF),
-                              LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(back, LV_OPA_20, LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    screen_swipe_back_ignore(back, true);
+    lv_obj_t* back = MakeHeaderButton(screen, 16, 20, 72, 72);
     lv_obj_add_event_cb(back, OnBackClicked, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* back_icon = lv_image_create(back);
     lv_image_set_src(back_icon, "A:ic_app_back.spng");
@@ -388,8 +411,20 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
     screen_make_input_passive(title);
+
+    s_ui.period = lv_label_create(screen);
+    lv_label_set_text(s_ui.period, "");
+    lv_obj_set_width(s_ui.period, 480);
+    lv_label_set_long_mode(s_ui.period, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(s_ui.period, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.period, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_ui.period, LV_TEXT_ALIGN_CENTER,
+                                LV_PART_MAIN);
+    lv_obj_align(s_ui.period, LV_ALIGN_TOP_MID, 0, 60);
+    screen_make_input_passive(s_ui.period);
 
     lv_obj_t* refresh = lv_button_create(screen);
     lv_obj_remove_style_all(refresh);
@@ -413,8 +448,8 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 20, 92);
-    lv_obj_set_size(s_ui.list, 680, 556);
+    lv_obj_set_pos(s_ui.list, 20, 100);
+    lv_obj_set_size(s_ui.list, 680, 500);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
@@ -431,7 +466,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.status, LV_ALIGN_TOP_MID, 0, 664);
+    lv_obj_align(s_ui.status, LV_ALIGN_TOP_MID, 0, 640);
     screen_make_input_passive(s_ui.status);
 
     lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
@@ -446,6 +481,8 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_active.store(true, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_busy.store(false, std::memory_order_release);
+        SetPeriodText(s_period);
+        BuildRows();
         StartFetch();
     } else {
         ESP_LOGI(TAG, "unload: checkin_screen");
@@ -454,29 +491,3 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_busy.store(false, std::memory_order_release);
     }
 }
-
-namespace {
-
-void OnScreenUnloaded(lv_event_t* event) {
-    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
-    if (target != s_ui.screen) {
-        return;
-    }
-    s_active.store(false, std::memory_order_release);
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_busy.store(false, std::memory_order_release);
-}
-
-void OnScreenDeleted(lv_event_t* event) {
-    lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
-    if (target != s_ui.screen) {
-        return;
-    }
-    s_active.store(false, std::memory_order_release);
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_busy.store(false, std::memory_order_release);
-    s_tasks.clear();
-    s_ui = Ui{};
-}
-
-}  // namespace
