@@ -19,7 +19,7 @@ constexpr const char* kSettingsNs = "podcast";
 constexpr const char* kKeyDeviceToken = "device_token";
 constexpr const char* kApiBase = "https://www.yi-edu.com";
 constexpr int kHttpTimeoutMs = 20000;
-constexpr int kUploadTimeoutMs = 60000;
+constexpr int kUploadTimeoutMs = 120000;
 
 std::mutex s_http_mutex;
 
@@ -176,7 +176,7 @@ void ParseTask(const cJSON* item, std::vector<PlanTask>& out) {
     task.date = JsonString(item, "date");
     task.period = JsonString(item, "period");
     task.done = JsonBool(item, "done", false);
-    if (task.id.empty() || task.text.empty()) {
+    if (task.text.empty()) {
         return;
     }
     out.push_back(std::move(task));
@@ -256,11 +256,15 @@ bool PlanClient::Ingest(const std::string& period, const std::string& date,
     }
     std::string body;
     int status = 0;
+    const size_t wav_bytes = wav.size();
     if (!HttpRequest("POST", path, token, "audio/wav",
                      std::move(wav), body, status, error, kUploadTimeoutMs)) {
-        ESP_LOGW(TAG, "ingest failed: %s", error.c_str());
+        ESP_LOGW(TAG, "ingest failed (%u bytes): %s",
+                 static_cast<unsigned>(wav_bytes), error.c_str());
         return false;
     }
+    ESP_LOGI(TAG, "POST %s (%u bytes) -> %d: %.200s", path.c_str(),
+             static_cast<unsigned>(wav_bytes), status, body.c_str());
     out.clear();
     ParseTaskList(body, out);
     return true;
@@ -319,8 +323,10 @@ bool PlanClient::EditWithVoice(const std::string& id, std::string wav,
         "/api/device/v1/plan/tasks/" + UrlEncode(id) + "/edit";
     if (!HttpRequest("POST", path, token, "audio/wav", std::move(wav), body,
                      status, error, kUploadTimeoutMs)) {
+        ESP_LOGW(TAG, "edit failed: %s", error.c_str());
         return false;
     }
+    ESP_LOGI(TAG, "POST %s -> %d: %.200s", path.c_str(), status, body.c_str());
     cJSON* root = cJSON_Parse(body.c_str());
     if (root == nullptr) {
         error = "改写结果格式错误";

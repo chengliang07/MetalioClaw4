@@ -630,7 +630,13 @@ void PostUpload(UploadResult* result) {
                 }
                 s_busy.store(false, std::memory_order_release);
                 if (!resolved->ok) {
-                    ApplyPhase(Phase::List);
+                    if (!resolved->for_edit && !resolved->wav.empty()) {
+                        // 保留录音，退回「取消 / 确认上传」，学生可以直接重传。
+                        s_wav = std::move(resolved->wav);
+                        ApplyPhase(Phase::Preview);
+                    } else {
+                        ApplyPhase(Phase::List);
+                    }
                     SetStatus(resolved->error.c_str());
                     SetEditStatus(resolved->error.c_str());
                     return;
@@ -679,9 +685,10 @@ void StartUpload() {
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<UploadResult*>(arg);
+                // 传副本：失败时还能把原始录音还给页面重传。
                 result->ok = PlanClient::Ingest(result->period, result->date,
-                                                std::move(result->wav),
-                                                result->tasks, result->error);
+                                                result->wav, result->tasks,
+                                                result->error);
                 PostUpload(result);
                 vTaskDelete(nullptr);
             },
