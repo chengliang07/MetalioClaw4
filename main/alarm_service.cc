@@ -1,6 +1,7 @@
 #include "alarm_service.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -162,21 +163,30 @@ void AlarmService::Load() {
             continue;
         }
         // 格式：id|hour|minute|daily|enabled|at_epoch|label
-        int id = 0, hour = 0, minute = 0, daily = 0, enabled = 1;
-        long long at = 0;
-        char label[96] = {0};
-        if (std::sscanf(raw.c_str(), "%d|%d|%d|%d|%d|%lld|%95[^|]", &id, &hour,
-                        &minute, &daily, &enabled, &at, label) < 6) {
+        // 手工按 '|' 切分，避免 sscanf 的 %lld（同样不受 nano 格式支持）
+        std::string fields[7];
+        int field_count = 0;
+        size_t pos = 0;
+        while (field_count < 7) {
+            size_t next = raw.find('|', pos);
+            if (next == std::string::npos) {
+                fields[field_count++] = raw.substr(pos);
+                break;
+            }
+            fields[field_count++] = raw.substr(pos, next - pos);
+            pos = next + 1;
+        }
+        if (field_count < 6) {
             continue;
         }
         Alarm alarm;
-        alarm.id = id;
-        alarm.hour = hour;
-        alarm.minute = minute;
-        alarm.daily = daily != 0;
-        alarm.enabled = enabled != 0;
-        alarm.at_epoch = static_cast<int64_t>(at);
-        alarm.label = label;
+        alarm.id = std::atoi(fields[0].c_str());
+        alarm.hour = std::atoi(fields[1].c_str());
+        alarm.minute = std::atoi(fields[2].c_str());
+        alarm.daily = std::atoi(fields[3].c_str()) != 0;
+        alarm.enabled = std::atoi(fields[4].c_str()) != 0;
+        alarm.at_epoch = static_cast<int64_t>(std::strtoll(fields[5].c_str(), nullptr, 10));
+        alarm.label = (field_count >= 7) ? fields[6] : std::string();
         alarms_.push_back(alarm);
     }
 }
@@ -189,11 +199,17 @@ void AlarmService::Save() const {
         std::snprintf(key, sizeof(key), "a%d", i);
         if (i < static_cast<int>(alarms_.size())) {
             const Alarm& a = alarms_[i];
-            char buf[192];
-            std::snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%lld|%s", a.id, a.hour,
-                          a.minute, a.daily ? 1 : 0, a.enabled ? 1 : 0,
-                          static_cast<long long>(a.at_epoch), a.label.c_str());
-            settings.SetString(key, buf);
+            // 不要用 printf 拼：ESP-IDF 用 newlib nano 格式，不支持 %lld，
+            // 参数会错位导致 %s 读到垃圾指针（真机在此崩溃）。
+            std::string rec;
+            rec += std::to_string(a.id);
+            rec += '|' + std::to_string(a.hour);
+            rec += '|' + std::to_string(a.minute);
+            rec += a.daily ? "|1" : "|0";
+            rec += a.enabled ? "|1" : "|0";
+            rec += '|' + std::to_string(a.at_epoch);
+            rec += '|' + a.label;
+            settings.SetString(key, rec);
         } else {
             settings.EraseKey(key);
         }
