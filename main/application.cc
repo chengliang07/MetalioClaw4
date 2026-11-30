@@ -1198,6 +1198,18 @@ void Application::SetDeviceState(DeviceState state) {
 }
 
 void Application::Reboot(const char* reason) {
+    // 远程驱动的重启在"连续短命重启"期间直接忽略，避免风暴
+    // （真机现象：连上 WiFi 后自己重启几遍才恢复）。
+    const bool remote_driven =
+        (reason != nullptr) &&
+        (std::strcmp(reason, "server_command_reboot") == 0 ||
+         std::strcmp(reason, "mcp_self_reboot") == 0);
+    if (remote_driven && RebootStorm::ShouldSuppress()) {
+        ESP_LOGW(TAG, "reboot suppressed (reason=%s, storm guard active)",
+                 reason);
+        return;
+    }
+    RebootStorm::NoteReboot();
     ESP_LOGI(TAG, "Rebooting...");
     ESP_LOGW(TAG, "REBOOT_REASON=application_reboot");
     RebootReason::Set(reason != nullptr ? reason : "application_reboot");

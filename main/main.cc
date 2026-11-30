@@ -293,6 +293,16 @@ extern "C" void app_main(void)
 
     // 开机第一行就告诉上一次是谁要求重启的（见 reboot_reason.h）
     RebootReason::LogAtBoot(static_cast<int>(esp_reset_reason()));
+    RebootStorm::OnBoot();
+    // 长时间正常运行后清零"连续短命重启"计数
+    xTaskCreate(
+        [](void*) {
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(60000));
+                RebootStorm::TickHealthy();
+            }
+        },
+        "boot_health", 2048, nullptr, 2, nullptr);
 
     // UI locale from NVS (must run before first screen create).
     I18n::Init();
