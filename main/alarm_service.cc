@@ -51,6 +51,24 @@ std::string FormatClock(int64_t epoch) {
 }
 }  // namespace
 
+
+namespace {
+// esp_timer 的任务栈很小（约 3.5KB），而播报要解码 OGG 并驱动声卡，
+// 直接在定时器回调里做会栈溢出崩溃。这里把"到点动作"丢到独立的 8KB 任务里。
+struct FireCtx {
+    std::string label;
+};
+
+void AlarmFireTask(void* arg) {
+    auto* ctx = static_cast<FireCtx*>(arg);
+    if (ctx != nullptr) {
+        AlarmService::FireNow(ctx->label);
+        delete ctx;
+    }
+    vTaskDelete(nullptr);
+}
+}  // namespace
+
 AlarmService& AlarmService::Get() {
     static AlarmService instance;
     return instance;
@@ -327,13 +345,11 @@ void AlarmService::Tick() {
     }
 }
 
-void AlarmService::Fire(const Alarm& alarm) {
-    ESP_LOGI(TAG, "FIRE id=%d label=%s", alarm.id, alarm.label.c_str());
-
-    // 屏幕卡片：不走具体页面，HomeScreen / 当前页面顶部通知即可
+void AlarmService::FireNow(const std::string& label) {
+    // 屏幕卡片：不依赖具体页面，当前页面顶部通知即可
     auto display = Board::GetInstance().GetDisplay();
     if (display != nullptr) {
-        std::string text = "⏰ " + alarm.label;
+        std::string text = "⏰ " + label;
         display->ShowNotification(text, 15000);
         display->SetChatMessage("assistant", text.c_str());
     }
@@ -343,5 +359,15 @@ void AlarmService::Fire(const Alarm& alarm) {
         Lang::Sounds::OGG_EXCLAMATION);
 
     // 震动：音量 0 或静音时也能感知
-    xTaskCreate(VibrateTask, "alarm_vib", 2048, nullptr, 4, nullptr);
+    xTaskCreate(VibrateTask, "alarm_vib", 3072, nullptr, 4, nullptr);
+}
+
+void AlarmService::Fire(const Alarm& alarm) {
+    ESP_LOGI(TAG, "FIRE id=%d label=%s", alarm.id, alarm.label.c_str());
+    // 不在 esp_timer 回调里做重活：拷一份 label 交给独立任务
+    auto* ctx = new FireCtx{alarm.label};
+    if (xTaskCreate(AlarmFireTask, "alarm_fire", 8192, ctx, 4, nullptr) != pdPASS) {
+        delete ctx;
+        ESP_LOGE(TAG, "failed to create alarm fire task");
+    }
 }

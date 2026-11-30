@@ -38,6 +38,9 @@ public:
 
     bool TimeSynced() const;
 
+    // 在独立任务里执行的播报实现（解码 OGG 需要较大栈，不能放 esp_timer 回调里）
+    static void FireNow(const std::string& label);
+
 private:
     struct Alarm {
         int id = 0;
