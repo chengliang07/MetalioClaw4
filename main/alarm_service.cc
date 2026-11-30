@@ -40,13 +40,35 @@ void VibrateTask(void* /*arg*/) {
     vTaskDelete(nullptr);
 }
 
+// 固定东八区，用纯算术换算，不依赖 newlib 的时区实现
+// （localtime_r/mktime 在真机上偶发崩溃，且我们不需要其它时区）。
+constexpr int64_t kTzOffsetSec = 8 * 3600;
+
+int64_t FloorDiv(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) {
+        --q;
+    }
+    return q;
+}
+
+void HmFromEpoch(int64_t epoch, int* hour, int* minute) {
+    int64_t local = epoch + kTzOffsetSec;
+    int64_t sec_in_day = local - FloorDiv(local, 86400) * 86400;
+    if (hour != nullptr) {
+        *hour = static_cast<int>(sec_in_day / 3600);
+    }
+    if (minute != nullptr) {
+        *minute = static_cast<int>((sec_in_day % 3600) / 60);
+    }
+}
+
 std::string FormatClock(int64_t epoch) {
-    time_t t = static_cast<time_t>(epoch);
-    struct tm tm_local = {};
-    localtime_r(&t, &tm_local);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%02d:%02d", tm_local.tm_hour,
-                  tm_local.tm_min);
+    int hour = 0;
+    int minute = 0;
+    HmFromEpoch(epoch, &hour, &minute);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
     return std::string(buf);
 }
 }  // namespace
@@ -181,24 +203,20 @@ void AlarmService::Save() const {
 }
 
 bool AlarmService::ComputeDailyNext(int hour, int minute, int64_t* out_epoch) {
-    time_t now = static_cast<time_t>(NowEpoch());
-    struct tm tm_next = {};
-    localtime_r(&now, &tm_next);
-    tm_next.tm_hour = hour;
-    tm_next.tm_min = minute;
-    tm_next.tm_sec = 0;
-    time_t candidate = mktime(&tm_next);
-    if (candidate <= now) {
-        tm_next.tm_mday += 1;
-        tm_next.tm_hour = hour;
-        tm_next.tm_min = minute;
-        tm_next.tm_sec = 0;
-        candidate = mktime(&tm_next);
+    const int64_t now = NowEpoch();
+    const int64_t local = now + kTzOffsetSec;
+    const int64_t day = FloorDiv(local, 86400);
+    const int64_t sec_in_day = local - day * 86400;
+    const int64_t target = static_cast<int64_t>(hour) * 3600 + minute * 60;
+    int64_t next_day = day;
+    if (target <= sec_in_day) {
+        next_day += 1;
     }
+    const int64_t candidate = next_day * 86400 + target - kTzOffsetSec;
     if (candidate <= now) {
         return false;
     }
-    *out_epoch = static_cast<int64_t>(candidate);
+    *out_epoch = candidate;
     return true;
 }
 
@@ -213,18 +231,20 @@ int AlarmService::SetAfterMinutes(int minutes, const std::string& label,
     if (static_cast<int>(alarms_.size()) >= kMaxAlarms) {
         return -1;
     }
+    ESP_LOGI(TAG, "S1 checks passed");
     Alarm alarm;
     alarm.id = next_id_++;
     alarm.at_epoch = NowEpoch() + static_cast<int64_t>(minutes) * 60;
     alarm.daily = false;
     alarm.label = label.empty() ? "时间到了" : label;
-    time_t t = static_cast<time_t>(alarm.at_epoch);
-    struct tm tm_local = {};
-    localtime_r(&t, &tm_local);
-    alarm.hour = tm_local.tm_hour;
-    alarm.minute = tm_local.tm_min;
+    ESP_LOGI(TAG, "S2 fields set");
+    HmFromEpoch(alarm.at_epoch, &alarm.hour, &alarm.minute);
+    ESP_LOGI(TAG, "S3 hm=%d:%d", alarm.hour, alarm.minute);
+    HmFromEpoch(alarm.at_epoch, &alarm.hour, &alarm.minute);
     alarms_.push_back(alarm);
+    ESP_LOGI(TAG, "S4 pushed");
     Save();
+    ESP_LOGI(TAG, "S5 saved");
     if (trigger_epoch != nullptr) {
         *trigger_epoch = alarm.at_epoch;
     }
