@@ -338,7 +338,8 @@ void ReturnHome() {
     lv_obj_t* old_screen = lv_screen_active();
     lv_obj_t* target = s_return_screen;
     s_return_screen = nullptr;
-    if (target == nullptr || target == old_screen) {
+    if (target == nullptr || target == old_screen ||
+        !lv_obj_is_valid(target)) {
         target = HomeScreen::Create();
     }
     lv_screen_load(target);
