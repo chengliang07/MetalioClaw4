@@ -147,7 +147,11 @@ lv_obj_t* s_user_text_bubble = nullptr;
 lv_obj_t* s_user_row = nullptr;
 // 本轮用户气泡是否已经建好。为 false 时来文本就新建一条，为 true 就原地更新。
 // 用它取代“清指针”的判断，避免同一句被建两次。
-std::atomic<bool> s_user_turn_open{false};
+// 每“真正新开一句”自增一次；UI 只按 turn id 决定新建还是更新用户气泡。
+// 这样不再依赖清指针/布尔标记，VAD 重复触发也不会多出气泡。
+std::atomic<uint32_t> s_turn_seq{0};
+std::atomic<uint32_t> s_last_speech_ms{0};
+uint32_t s_ui_turn = 0;  // UI 线程：当前已建用户气泡属于哪一轮
 lv_obj_t* s_chat = nullptr;
 // 状态胶囊：容器 + 发光圆点，颜色跟 State 走。
 lv_obj_t* s_status_pill = nullptr;
@@ -535,6 +539,7 @@ bool post_ui(uint32_t session, State state, const char* status,
         bool close_assistant;
         bool reset_user;
         bool replace_user;
+        uint32_t turn;
     };
     if (!session_alive(session)) state = State::Error;
     auto* payload = new UiPayload{};
@@ -550,6 +555,7 @@ bool post_ui(uint32_t session, State state, const char* status,
     payload->close_assistant = close_assistant;
     payload->reset_user = reset_user;
     payload->replace_user = replace_user;
+    payload->turn = s_turn_seq.load(std::memory_order_acquire);
     if (lv_async_call([](void* data) {
             std::unique_ptr<UiPayload> item(static_cast<UiPayload*>(data));
             if (!session_alive(item->session)) return;
@@ -565,18 +571,11 @@ bool post_ui(uint32_t session, State state, const char* status,
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_answer.clear();
             }
-            if (item->reset_user) {
-                // 只标记“新的一轮”，不清指针：清空后同一句的 done 会再建一条，
-                // 屏幕上就是两条一样的字幕；随后一条被过期回收，看着像“合并”。
-                s_user_turn_open.store(false, std::memory_order_release);
-            }
-            // 用户气泡先占位（"…"）再回填：新模型的 ASR 转写比 response.start
-            // 晚到，先建 Assistant 气泡会导致 AI 气泡跑到用户前面。
-            // 空文本表示“本轮到结束都没拿到转写”，直接删掉占位气泡。
-            if (item->replace_user && item->role == BubbleRole::User) {
-                if (item->append.empty()) {
-                    // 只在气泡里还是占位 "…" 时才回收；已经回填过正文就别删，
-                    // 否则会把这一轮的正文气泡删掉。
+            // 用户气泡按 turn id 管理：同一轮只更新，不同轮才新建。
+            // 不再依赖“清指针 / 布尔标记”，VAD 抖动和异步乱序都不会多出气泡。
+            if (item->role == BubbleRole::User) {
+                if (item->replace_user && item->append.empty()) {
+                    // 占位回收：只在气泡里还是 "…" 时删，正文不动。
                     bool placeholder_only = false;
                     {
                         std::lock_guard<std::mutex> lock(s_text_mutex);
@@ -598,22 +597,23 @@ bool post_ui(uint32_t session, State state, const char* status,
                     }
                     return;
                 }
-                if (s_user_text_label != nullptr &&
-                    s_user_turn_open.load(std::memory_order_acquire)) {
+                if (item->append.empty()) return;
+                if (item->turn == s_ui_turn && s_user_text_label != nullptr) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
-                    s_user_text = item->append;
+                    if (item->append_user) {
+                        s_user_text += item->append;
+                    } else {
+                        s_user_text = item->append;
+                    }
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
                     resize_bubble(s_user_text_bubble, s_user_text_label,
                                   s_user_text.c_str(), true);
                     scroll_chat_to_bottom();
-                    ESP_LOGI(TAG, "user bubble updated %u bytes",
-                             (unsigned)s_user_text.size());
+                    ESP_LOGI(TAG, "user bubble updated %u bytes turn=%u",
+                             (unsigned)s_user_text.size(), (unsigned)item->turn);
                     return;
                 }
-                // 没有可回填的气泡（占位被超时回收 / 占位投递失败）：
-                // 这里原来直接 return，整句转写被吞掉 —— 就是“我说的没字幕”。
-                // 继续往下走，新建一条用户气泡。
-                ESP_LOGW(TAG, "user replace without bubble, creating new");
+                ESP_LOGI(TAG, "user bubble new turn=%u", (unsigned)item->turn);
             }
             // generation 只用来丢弃过期的流式文本；用户气泡是结构性消息，
             // 晚一拍到也必须在，否则最终会被 response.start 的 generation++
@@ -639,20 +639,6 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_assistant_row = nullptr;
             }
             if (item->append.empty() || s_chat == nullptr) return;
-            if (item->append_user && item->role == BubbleRole::User &&
-                s_user_text_label != nullptr && s_user_turn_open) {
-                std::lock_guard<std::mutex> lock(s_text_mutex);
-                s_user_text += item->append;
-                lv_label_set_text(s_user_text_label, s_user_text.c_str());
-                // 用户气泡都很短，但同样是流式追加：60ms 一次重排足够，
-                // 每个 delta 都 lv_obj_update_layout 会拖慢音频播放。
-                const uint32_t now = now_ms();
-                if (now - s_text_layout_ms < 60) return;
-                s_text_layout_ms = now;
-                resize_bubble(s_user_text_bubble, s_user_text_label, s_user_text.c_str(), true);
-                scroll_chat_to_bottom();
-                return;
-            }
             if (!item->replace_text && item->role == BubbleRole::Assistant &&
                 s_text != nullptr) {
                 bool overflow = false;
@@ -823,7 +809,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_user_text_label = label;
                 s_user_text_bubble = bubble;
                 s_user_row = row;
-                s_user_turn_open.store(true, std::memory_order_release);
+                s_ui_turn = item->turn;
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_user_text = item->append;
                 ESP_LOGI(TAG, "user bubble created %u bytes",
@@ -1161,17 +1147,21 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_last_audio_ms.store(now, std::memory_order_relaxed);
             s_rstart_ms.store(now, std::memory_order_relaxed);
         }
-        // VAD 会对同一句话抖出多次 speech_stopped。本轮气泡已经在显示时
-        // 直接忽略后面的，否则会把 turn_open 又置回 false、再建一条占位，
-        // done 到来时就多出一条重复字幕。
-        if (s_user_turn_open.load(std::memory_order_acquire)) {
-            s_user_pending_ms.store(now_ms(), std::memory_order_release);
-            return;
+        // VAD 会对同一句话抖出多次 speech_stopped：400ms 内的重复直接忽略，
+        // 否则同一句会被分配多个 turn id，屏幕上就出现两条、三条同样的字幕。
+        {
+            const uint32_t now_speech = now_ms();
+            const uint32_t last_speech =
+                s_last_speech_ms.load(std::memory_order_acquire);
+            if (last_speech != 0 && now_speech - last_speech < 400) {
+                s_user_pending_ms.store(now_speech, std::memory_order_release);
+                return;
+            }
+            s_last_speech_ms.store(now_speech, std::memory_order_release);
+            s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
         }
-        // 每开口一次就另起一条用户气泡：先把上一条“封口”（只清指针，
-        // 不删气泡），再建占位。只靠 response.done 清指针时，一旦那条事件
-        // 顺序不对或没到，后续转写就会一直回填到上一条气泡里 —— 表现为
-        // 同一块区域被反复改写，而不是像 AI 那样一句一条。
+        // 新的一轮：分配新的 turn id，后面的文本都会带着它。UI 侧靠 id
+        // 决定“更新这一条”还是“新建一条”，不再依赖清指针/布尔状态。
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
         if (!s_user_pending.exchange(true, std::memory_order_acq_rel)) {
             post_ui(session, State::Answering, "思考中…", BubbleRole::User,
