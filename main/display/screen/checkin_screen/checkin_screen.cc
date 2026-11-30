@@ -115,12 +115,8 @@ void BuildRows() {
     lv_obj_clean(s_ui.list);
 
     if (s_tasks.empty()) {
-        lv_obj_t* empty = lv_label_create(s_ui.list);
-        lv_label_set_text(empty, I18n::T("今天还没有打卡任务"));
-        lv_obj_set_style_text_font(empty, &font_puhui_30_4, LV_PART_MAIN);
-        lv_obj_set_style_text_color(empty, lv_color_hex(kColorSubtle),
-                                    LV_PART_MAIN);
-        lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 60);
+        // 空状态只写状态栏文案，不在 flex 列表里塞 align 出来的控件。
+        SetStatus(I18n::T("今天还没有打卡任务"));
         return;
     }
 

@@ -226,12 +226,8 @@ void BuildList() {
     lv_obj_clean(s_ui.list);
 
     if (s_tasks.empty()) {
-        lv_obj_t* empty = lv_label_create(s_ui.list);
-        lv_label_set_text(empty, I18n::T("今天还没有数学讲题任务"));
-        lv_obj_set_style_text_font(empty, &font_puhui_30_4, LV_PART_MAIN);
-        lv_obj_set_style_text_color(empty, lv_color_hex(kColorSubtle),
-                                    LV_PART_MAIN);
-        lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 60);
+        // 空状态只写状态栏文案，不在 flex 列表里塞 align 出来的控件。
+        SetListStatus(I18n::T("今天还没有数学讲题任务"));
         return;
     }
 
@@ -817,6 +813,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     s_ui.screen = screen;
     s_return_screen = return_screen;
     s_phase = Phase::List;
+    ESP_LOGI(TAG, "create: begin");
 
     lv_obj_t* back = MakeButton(screen, 16, 20, 72, 72, "", 0x1E2A45,
                                 OnBackClicked);
@@ -837,6 +834,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     MakeButton(screen, 592, 26, 108, 56, I18n::T("刷新"), 0x1E2A45,
                OnRefreshClicked);
+
+    ESP_LOGI(TAG, "create: header done");
 
     // ---- 列表页 ----
     s_ui.list_page = lv_obj_create(screen);
@@ -869,6 +868,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 528);
     screen_make_input_passive(s_ui.list_status);
+
+    ESP_LOGI(TAG, "create: list done");
 
     // ---- 详情页 ----
     s_ui.detail_page = lv_obj_create(screen);
@@ -943,6 +944,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.status);
 
+    ESP_LOGI(TAG, "create: detail done");
     lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
                         nullptr);
     lv_obj_add_event_cb(screen, OnScreenDeleted, LV_EVENT_DELETE, nullptr);
@@ -956,7 +958,9 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_fetch_busy.store(false, std::memory_order_release);
         s_upload_busy.store(false, std::memory_order_release);
+        ESP_LOGI(TAG, "load: building list");
         ShowList();
+        ESP_LOGI(TAG, "load: starting fetch");
         StartFetch();
     } else {
         ESP_LOGI(TAG, "unload: math_screen");

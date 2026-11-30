@@ -204,12 +204,8 @@ void BuildList() {
     lv_obj_clean(s_ui.list);
 
     if (s_tasks.empty()) {
-        lv_obj_t* empty = lv_label_create(s_ui.list);
-        lv_label_set_text(empty, I18n::T("还没有计划，点下面「说计划」讲一讲"));
-        lv_obj_set_style_text_font(empty, &font_puhui_20_4, LV_PART_MAIN);
-        lv_obj_set_style_text_color(empty, lv_color_hex(kColorSubtle),
-                                    LV_PART_MAIN);
-        lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 40);
+        // 空状态只写状态栏文案，不在 flex 列表里塞 align 出来的控件。
+        SetStatus(I18n::T("还没有计划，点下面「说计划」讲一讲"));
         return;
     }
 
