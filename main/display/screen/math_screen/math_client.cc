@@ -22,6 +22,7 @@ constexpr int kHttpTimeoutMs = 20000;
 constexpr int kUploadTimeoutMs = 60000;
 
 std::mutex s_http_mutex;
+std::string s_last_debug;
 
 std::string FriendlyError(const char* code, int status) {
     const std::string value = code != nullptr ? code : "";
@@ -241,6 +242,16 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         }
         ESP_LOGI(TAG, "GET %s -> %d bytes: %.160s", path.c_str(),
                  static_cast<int>(body.size()), body.c_str());
+        {
+            std::string snippet = body.substr(0, 90);
+            for (char& ch : snippet) {
+                if (ch == '\n' || ch == '\r') {
+                    ch = ' ';
+                }
+            }
+            s_last_debug = "HTTP " + std::to_string(status) + " " +
+                           std::to_string(body.size()) + "B " + snippet;
+        }
         cJSON* root = cJSON_Parse(body.c_str());
         if (root == nullptr) {
             out_error = "数学任务格式错误";
@@ -286,6 +297,10 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
     }
     ESP_LOGI(TAG, "fetched %d math tasks", count);
     return true;
+}
+
+std::string MathClient::LastDebug() {
+    return s_last_debug;
 }
 
 bool MathClient::UploadAttempt(const std::string& id, std::string wav,

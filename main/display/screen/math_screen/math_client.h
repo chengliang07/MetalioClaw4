@@ -26,4 +26,6 @@ public:
     static bool FetchFeedback(const std::string& id, MathTask& out,
                               std::string& error);
     static std::string Today();
+    // 最近一次列表请求的调试摘要（HTTP 状态 + 响应片段），用于页面空列表时自证。
+    static std::string LastDebug();
 };
