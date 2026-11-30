@@ -428,7 +428,10 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
         podcast.completed = JsonBool(item, "completed", "is_completed");
         // 列表接口若已带回临时播放地址，直接种进缓存，点击时无需再等 /play。
         const char* list_play_url = JsonString(item, "play_url", "url");
-        if (list_play_url[0] != '\0' && !podcast.id.empty()) {
+        // 只接受同域地址：列表里的 Supabase 直链（*.supabase.co）设备连不上，
+        // 用它反而会连接被重置。同域代理地址（/podcast-audio/sb/...）照用。
+        if (list_play_url[0] != '\0' && !podcast.id.empty() &&
+            UrlBelongsToApiHost(list_play_url)) {
             PodcastPlayInfo info;
             info.ok = true;
             info.url = list_play_url;
@@ -493,38 +496,10 @@ PodcastPlayInfo PodcastClient::ResolvePlayUrl(const std::string& podcast_id,
     const std::string url = api_base + "/api/device/v1/podcasts/" +
                             UrlEncode(podcast_id) + "/play";
 
-    // /play 在设备上实测要 3~6 秒（两次 TLS + 服务端排队），而它返回的就是
-    // 固定的 /stream 地址（请求自带设备 Bearer）。直接拼出来就能省掉这一整段；
-    // 只有真的 403/404 才会调 ReportDirectStreamFailure() 回退到 /play。
-    if (s_direct_stream_enabled.load(std::memory_order_relaxed)) {
-        result.ok = true;
-        result.url = api_base + "/api/device/v1/podcasts/" +
-                     UrlEncode(podcast_id) + "/stream";
-        result.format = "mp3";
-        {
-            std::lock_guard<std::mutex> lock(s_play_cache_mutex);
-            bool replaced = false;
-            for (auto& entry : s_play_cache) {
-                if (entry.id == podcast_id) {
-                    entry.info = result;
-                    entry.expires = time(nullptr) + 10 * 60;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced) {
-                if (s_play_cache.size() >= 8) {
-                    s_play_cache.erase(s_play_cache.begin());
-                }
-                s_play_cache.push_back(
-                    {podcast_id, result, time(nullptr) + 10 * 60});
-            }
-        }
-        ESP_LOGI(TAG, "[timing] resolve direct id=%s dt=%dms",
-                 podcast_id.c_str(),
-                 static_cast<int>((esp_timer_get_time() - started_us) / 1000));
-        return result;
-    }
+    // 必须走 /play：它会把 Supabase 直链重写成同域代理
+    // https://<api>/podcast-audio/sb/...，设备只需一次 TLS（同一域名）。
+    // 反过来"直接拼 /stream"会多一次 302 跳到存储域，等于多一次握手，实测更慢；
+    // 列表里的 play_url 是 *.supabase.co 直链，设备连不上（会被重置），也不能用。
 
     // 并发去重：如果别的线程正在解析同一集，就等它的结果。
     // 最多等 2 秒：预取线程若卡在慢请求上，点击不能跟着一起等（实测能等出十几秒），
