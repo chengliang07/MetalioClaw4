@@ -712,27 +712,21 @@ void LaunchPlan(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* app = PlanScreen::Create(old_scr);
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
-    if (old_scr != nullptr && old_scr != app) {
-        lv_obj_delete_async(old_scr);
-    }
+    // 注意：old_scr 是「返回」目标，不能在这里删，否则返回时是野指针。
 }
 void LaunchMath(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* app = MathScreen::Create(old_scr);
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
-    if (old_scr != nullptr && old_scr != app) {
-        lv_obj_delete_async(old_scr);
-    }
+    // 注意：old_scr 是「返回」目标，不能在这里删，否则返回时是野指针。
 }
 void LaunchCheckin(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* app = CheckinScreen::Create(old_scr);
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
-    if (old_scr != nullptr && old_scr != app) {
-        lv_obj_delete_async(old_scr);
-    }
+    // 注意：old_scr 是「返回」目标，不能在这里删，否则返回时是野指针。
 }
 void LaunchSdCard(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();

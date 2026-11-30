@@ -23,6 +23,33 @@ constexpr int kUploadTimeoutMs = 60000;
 
 std::mutex s_http_mutex;
 
+std::string FriendlyError(const char* code, int status) {
+    const std::string value = code != nullptr ? code : "";
+    if (value == "invalid_audio") {
+        return "录音格式不支持，再讲一次";
+    }
+    if (value == "device_unauthorized") {
+        return "设备未授权，请联系老师";
+    }
+    if (value == "task_not_found") {
+        return "这条计划已经不存在";
+    }
+    if (!value.empty() && value.compare(0, 7, "http://") != 0 &&
+        value.compare(0, 8, "https://") != 0) {
+        return value;
+    }
+    if (status == 401 || status == 403) {
+        return "设备未授权，请联系老师";
+    }
+    if (status == 404) {
+        return "计划服务还没开通，稍后再试";
+    }
+    if (status >= 500) {
+        return "计划服务暂时不可用，稍后再试";
+    }
+    return "计划服务返回 HTTP " + std::to_string(status);
+}
+
 const char* JsonString(const cJSON* object, const char* key) {
     const cJSON* item = cJSON_GetObjectItem(object, key);
     return cJSON_IsString(item) ? item->valuestring : "";
@@ -125,15 +152,13 @@ bool HttpRequest(const char* method, const std::string& path,
         return true;
     }
     cJSON* root = cJSON_Parse(body.c_str());
+    const char* detail = nullptr;
     if (root != nullptr) {
-        const char* detail = JsonString(root, "error");
-        if (detail != nullptr && detail[0] != '\0') {
-            error = detail;
-        }
-        cJSON_Delete(root);
+        detail = JsonString(root, "error");
     }
-    if (error.empty()) {
-        error = "计划服务返回 HTTP " + std::to_string(status);
+    error = FriendlyError(detail, status);
+    if (root != nullptr) {
+        cJSON_Delete(root);
     }
     return false;
 }
@@ -212,7 +237,8 @@ bool PlanClient::Fetch(const std::string& period, const std::string& date,
     return true;
 }
 
-bool PlanClient::Ingest(std::string wav, std::vector<PlanTask>& out,
+bool PlanClient::Ingest(const std::string& period, const std::string& date,
+                        std::string wav, std::vector<PlanTask>& out,
                         std::string& error) {
     error.clear();
     if (wav.empty()) {
@@ -223,9 +249,14 @@ bool PlanClient::Ingest(std::string wav, std::vector<PlanTask>& out,
     if (!LoadDeviceToken(token, error)) {
         return false;
     }
+    std::string path = "/api/device/v1/plan/ingest?period=" +
+                       UrlEncode(period.empty() ? "day" : period);
+    if (!date.empty()) {
+        path += "&date=" + UrlEncode(date);
+    }
     std::string body;
     int status = 0;
-    if (!HttpRequest("POST", "/api/device/v1/plan/ingest", token, "audio/wav",
+    if (!HttpRequest("POST", path, token, "audio/wav",
                      std::move(wav), body, status, error, kUploadTimeoutMs)) {
         ESP_LOGW(TAG, "ingest failed: %s", error.c_str());
         return false;
