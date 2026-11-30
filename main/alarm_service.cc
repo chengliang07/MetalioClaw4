@@ -374,20 +374,15 @@ int AlarmService::SetAfterMinutes(int minutes, const std::string& label,
     if (static_cast<int>(alarms_.size()) >= kMaxAlarms) {
         return -1;
     }
-    ESP_LOGI(TAG, "S1 checks passed");
     Alarm alarm;
     alarm.id = next_id_++;
     alarm.at_epoch = NowEpoch() + static_cast<int64_t>(minutes) * 60;
     alarm.daily = false;
     alarm.label = label.empty() ? "时间到了" : label;
-    ESP_LOGI(TAG, "S2 fields set");
     HmFromEpoch(alarm.at_epoch, &alarm.hour, &alarm.minute);
-    ESP_LOGI(TAG, "S3 hm=%d:%d", alarm.hour, alarm.minute);
     HmFromEpoch(alarm.at_epoch, &alarm.hour, &alarm.minute);
     alarms_.push_back(alarm);
-    ESP_LOGI(TAG, "S4 pushed");
     Save();
-    ESP_LOGI(TAG, "S5 saved");
     if (trigger_epoch != nullptr) {
         *trigger_epoch = alarm.at_epoch;
     }
