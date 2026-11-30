@@ -1756,6 +1756,13 @@ void OnPetClicked(lv_event_t* /*event*/) {
     s_last_tap_ms = now;
     s_last_active_ms = now;
     s_has_transient = false;
+    // 正在说话时点身体 = 打断，不再叠一个动作。
+    if (s_voice_state == kDeviceStateSpeaking) {
+        ESP_LOGI(TAG, "tap while speaking -> abort speaking");
+        Application::GetInstance().AbortSpeaking(kAbortReasonNone);
+        UpdateBubble();
+        return;
+    }
     Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
     // 点宠物只做随机互动（走动 / 弹跳 / 开心 / 好奇），不再开语音会话。
     PlayRandomReaction();
