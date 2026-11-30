@@ -31,7 +31,7 @@ constexpr int32_t kPanelSize = 720;
 constexpr int kSampleRate = 16000;
 constexpr int kSamplesPerFrame = kSampleRate * 60 / 1000;
 constexpr int kBytesPerSample = 2;
-constexpr int kMaxRecordSeconds = 90;
+constexpr int kMaxRecordSeconds = 60;
 constexpr size_t kMaxRecordBytes =
     static_cast<size_t>(kSampleRate) * kBytesPerSample * kMaxRecordSeconds;
 constexpr int kMinRecordMs = 800;
@@ -263,8 +263,12 @@ void BuildList() {
         char meta[96];
         const char* date_text =
             task.date.empty() ? I18n::T("今天") : task.date.c_str();
-        const char* state_text =
-            task.status == "done" ? I18n::T("已批改") : I18n::T("待讲题");
+        const char* state_text = I18n::T("待讲题");
+        if (task.status == "done") {
+            state_text = I18n::T("已批改");
+        } else if (task.status == "grading") {
+            state_text = I18n::T("批改中");
+        }
         std::snprintf(meta, sizeof(meta), "%s · %s · %d/%d", date_text,
                       state_text, task.attempts, kMaxAttempts);
         lv_obj_t* meta_label = lv_label_create(card);
@@ -274,7 +278,10 @@ void BuildList() {
                                    LV_PART_MAIN);
         lv_obj_set_style_text_color(
             meta_label,
-            lv_color_hex(task.status == "done" ? kColorDone : kColorSubtle),
+            lv_color_hex(task.status == "done"
+                             ? kColorDone
+                             : (task.status == "grading" ? kColorAccent
+                                                         : kColorSubtle)),
             LV_PART_MAIN);
         lv_obj_remove_flag(meta_label, LV_OBJ_FLAG_CLICKABLE);
     }
@@ -324,6 +331,8 @@ void ShowDetail(size_t index) {
     RefreshDetailText();
     if (s_tasks[index].attempts >= kMaxAttempts) {
         SetStatus(I18n::T("这道题已经讲满 3 次"));
+    } else if (s_tasks[index].status == "grading") {
+        SetStatus(I18n::T("上次录音还在批改中，可以再讲一次"));
     } else {
         SetStatus(I18n::T("点「开始讲题」，把思路讲清楚"));
     }
@@ -632,9 +641,14 @@ void PostUpload(UploadResult* result) {
                 }
                 RefreshDetailText();
                 ApplyPhase(Phase::Done);
-                SetStatus(s_tasks[resolved->index].feedback.empty()
-                              ? I18n::T("已上传，等老师批改")
-                              : I18n::T("批改完成，看看老师的建议"));
+                const MathTask& updated = s_tasks[resolved->index];
+                if (!updated.feedback.empty()) {
+                    SetStatus(I18n::T("批改完成，看看老师的建议"));
+                } else if (updated.status == "grading") {
+                    SetStatus(I18n::T("已上传，批改中，稍后再看"));
+                } else {
+                    SetStatus(I18n::T("已上传，等老师批改"));
+                }
             },
             result) != LV_RESULT_OK) {
         s_upload_busy.store(false, std::memory_order_release);

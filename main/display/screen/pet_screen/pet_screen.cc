@@ -173,6 +173,10 @@ PetMood s_pending_reaction = PetMood::Idle;
 std::string s_status_text;
 bool s_bubble_reply = false;
 uint32_t s_reply_until_ms = 0;
+// “加载中…”只在开局几秒内显示，请求卡住也不会一直挂着。
+uint32_t s_loading_until_ms = 0;
+
+
 
 // 语音对话：与聊天页/数字人页共用 Application 的唤醒词、协议与 TTS 播放链路，
 // 宠物页只负责字幕和表情。状态由 LVGL 定时器轮询，跨线程不碰 LVGL。
@@ -757,6 +761,12 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
     if (!s_screen_active.load(std::memory_order_relaxed)) {
         return;
     }
+    // 请求卡死时兜底，别让页面一直处于 busy。
+    if (s_busy.load(std::memory_order_relaxed) &&
+        lv_tick_elaps(s_last_active_ms) > 25000) {
+        ESP_LOGW(TAG, "pet request timeout, clearing busy");
+        s_busy.store(false, std::memory_order_release);
+    }
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
         s_last_active_ms = lv_tick_get();
@@ -816,6 +826,13 @@ void UpdateBubble() {
         }
         s_bubble_reply = false;
     }
+    // 加载提示有时间上限，避免接口卡住时一直停在“加载中”。
+    if (s_loading_until_ms != 0 &&
+        static_cast<int32_t>(lv_tick_get() - s_loading_until_ms) < 0) {
+        SetSubtitle(I18n::T("加载中..."), kColorSubtle);
+        return;
+    }
+    s_loading_until_ms = 0;
     if (!s_status_text.empty()) {
         SetSubtitle(s_status_text.c_str(), kColorText);
         return;
@@ -1679,6 +1696,8 @@ void PostRequestResult(RequestResult* result) {
             [](void* data) {
                 std::unique_ptr<RequestResult> resolved(
                     static_cast<RequestResult*>(data));
+                // 请求有结果就撤掉加载提示，哪怕这次结果被丢弃。
+                s_loading_until_ms = 0;
                 if (!IsCurrentRequest(*resolved)) {
                     return;
                 }
@@ -1705,7 +1724,9 @@ void StartWorker(RequestKind kind) {
 
     // 有缓存时静默刷新，避免重新进入页面先闪一下“加载中”。
     if (!s_has_state) {
-        SetStatus(I18n::T("加载中..."));
+        s_status_text.clear();
+        s_loading_until_ms = lv_tick_get() + 3000;
+        UpdateBubble();
     }
 
     if (CreateWorkerTask(
@@ -1855,6 +1876,7 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_last_active_ms = lv_tick_get() - kWakeHintQuietMs;
         s_has_transient = false;
         s_has_pending_reaction = false;
+        s_loading_until_ms = 0;
         StartIdleTimer();
         if (s_has_state) {
             SetState(s_state);

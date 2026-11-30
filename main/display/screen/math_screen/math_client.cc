@@ -23,6 +23,35 @@ constexpr int kUploadTimeoutMs = 60000;
 
 std::mutex s_http_mutex;
 
+std::string FriendlyError(const char* code, int status) {
+    const std::string value = code != nullptr ? code : "";
+    if (value == "invalid_audio") {
+        return "录音格式不支持，再讲一次";
+    }
+    if (value == "device_unauthorized") {
+        return "设备未授权，请联系老师";
+    }
+    if (value == "task_not_found") {
+        return "这道题已经不存在，刷新看看";
+    }
+    if (value == "max_attempts_reached") {
+        return "这道题已经讲满 3 次";
+    }
+    if (!value.empty()) {
+        return value;
+    }
+    if (status == 401) {
+        return "设备未授权，请联系老师";
+    }
+    if (status == 404) {
+        return "这道题已经不存在，刷新看看";
+    }
+    if (status == 409) {
+        return "这道题已经讲满 3 次";
+    }
+    return "数学服务返回 HTTP " + std::to_string(status);
+}
+
 const char* JsonString(const cJSON* object, const char* key) {
     const cJSON* item = cJSON_GetObjectItem(object, key);
     return cJSON_IsString(item) ? item->valuestring : "";
@@ -119,15 +148,13 @@ bool HttpRequest(const char* method, const std::string& path,
         return true;
     }
     cJSON* root = cJSON_Parse(body.c_str());
+    const char* detail = nullptr;
     if (root != nullptr) {
-        const char* detail = JsonString(root, "error");
-        if (detail != nullptr && detail[0] != '\0') {
-            error = detail;
-        }
-        cJSON_Delete(root);
+        detail = JsonString(root, "error");
     }
-    if (error.empty()) {
-        error = "数学服务返回 HTTP " + std::to_string(status);
+    error = FriendlyError(detail, status);
+    if (root != nullptr) {
+        cJSON_Delete(root);
     }
     return false;
 }
