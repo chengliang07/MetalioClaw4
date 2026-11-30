@@ -1,5 +1,6 @@
 # Define source files
 set(SOURCES "audio/audio_codec.cc"
+    "alarm_service.cc"
             "audio/audio_service.cc"
             "display/screen/oral_screen/oral_screen.cc"
             "audio/codecs/no_audio_codec.cc"

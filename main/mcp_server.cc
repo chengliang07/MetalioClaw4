@@ -4,6 +4,7 @@
  */
 
 #include "mcp_server.h"
+#include "alarm_service.h"
 #include <esp_log.h>
 #include <esp_app_desc.h>
 #include <algorithm>
@@ -20,6 +21,19 @@
 #include "home_screen/home_screen.h"
 
 #define TAG "MCP"
+
+namespace {
+// PropertyList 没有 Has()，缺参数时 operator[] 会抛异常，这里统一包一层。
+template <typename T>
+bool TryGet(const PropertyList& props, const char* name, T* out) {
+    try {
+        *out = props[name].value<T>();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+}  // namespace
 
 McpServer::McpServer() {
 }
@@ -118,6 +132,78 @@ void McpServer::AddCommonTools() {
                 return true;
             });
     }
+
+
+    // ---- 闹钟 / 提醒 ----
+    // 语音说"几分钟后提醒我"或"每天七点叫我" -> 大模型调用这些工具 -> 落到固件里的 AlarmService。
+    // 提醒本身由固件在后台触发（本地提示音 + 屏幕卡片 + 震动），不依赖"一丢"页面。
+    AddTool("self.alarm.set",
+        "\u7ed9\u8bbe\u5907\u5b9a\u95f9\u949f\u6216\u63d0\u9192\u3002\u4e24\u79cd\u7528\u6cd5\uff1a\n"
+        "1. \u76f8\u5bf9\u65f6\u95f4\uff1a\u4f20 minutes\uff08\u5982\u201c\u51e0\u5206\u949f\u540e\u201d\uff09\n"
+        "2. \u7edd\u5bf9\u65f6\u95f4\uff1a\u4f20 hour \u548c minute\uff08\u5982\u201c\u660e\u5929\u65e9\u4e0a\u4e03\u70b9\u201d\uff09\uff0c"
+        "daily=true \u8868\u793a\u6bcf\u5929\u91cd\u590d\u3002\n"
+        "label \u662f\u63d0\u9192\u5185\u5bb9\uff08\u5982\u201c\u559d\u6c34\u201d\uff09\u3002\u8bbe\u7f6e\u6210\u529f\u540e\u8bf7\u544a\u8bc9\u7528\u6237\u5177\u4f53\u65f6\u95f4\u3002",
+        PropertyList({
+            Property("minutes", kPropertyTypeInteger, 1, 1440),
+            Property("hour", kPropertyTypeInteger, 0, 23),
+            Property("minute", kPropertyTypeInteger, 0, 59),
+            Property("daily", kPropertyTypeBoolean),
+            Property("label", kPropertyTypeString)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            auto& svc = AlarmService::Get();
+            if (!svc.TimeSynced()) {
+                return std::string("\u8bbe\u5907\u8fd8\u6ca1\u5bf9\u65f6\uff08\u521a\u5f00\u673a\u6216\u65ad\u7f51\uff09\uff0c\u7a0d\u540e\u518d\u8bd5\u3002");
+            }
+            std::string label;
+            TryGet(properties, "label", &label);
+            int64_t at = 0;
+            int id = -1;
+            int minutes = 0;
+            int hour = 0;
+            int minute = 0;
+            bool daily = false;
+            if (TryGet(properties, "minutes", &minutes)) {
+                id = svc.SetAfterMinutes(minutes, label, &at);
+            } else if (TryGet(properties, "hour", &hour)) {
+                TryGet(properties, "minute", &minute);
+                TryGet(properties, "daily", &daily);
+                id = svc.SetAtTime(hour, minute, daily, label, &at);
+            }
+            if (id < 0) {
+                return std::string("\u8bbe\u7f6e\u5931\u8d25\uff08\u53c2\u6570\u4e0d\u5bf9\u6216\u5df2\u6ee1 8 \u4e2a\uff09\u3002");
+            }
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "\u5df2\u5b9a\u597d\uff08#%d\uff09\u3002\u73b0\u5728\u662f\u8fd9\u4e2a\u72b6\u6001\uff1a%s",
+                          id, svc.Describe().c_str());
+            return std::string(buf);
+        });
+
+    AddTool("self.alarm.list",
+        "\u5217\u51fa\u5f53\u524d\u6240\u6709\u95f9\u949f\u4e0e\u63d0\u9192\u3002",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            return AlarmService::Get().Describe();
+        });
+
+    AddTool("self.alarm.cancel",
+        "\u53d6\u6d88\u95f9\u949f\u3002\u4f20 id \u53d6\u6d88\u6307\u5b9a\u95f9\u949f\uff1ball=true \u53d6\u6d88\u5168\u90e8\u3002",
+        PropertyList({
+            Property("id", kPropertyTypeInteger, 0, 999),
+            Property("all", kPropertyTypeBoolean)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            int id = 0;
+            bool all = false;
+            TryGet(properties, "id", &id);
+            TryGet(properties, "all", &all);
+            int count = 0;
+            AlarmService::Get().Cancel(all ? 0 : id, &count);
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "\u5df2\u53d6\u6d88 %d \u4e2a\u95f9\u949f\u3002", count);
+            return std::string(buf);
+        });
 
     auto camera = board.GetCamera();
     if (camera) {

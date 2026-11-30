@@ -16,6 +16,7 @@
 #include <string>
 
 #include "application.h"
+#include "alarm_service.h"
 #include "reboot_reason.h"
 #include "board.h"
 #include "i18n.h"
@@ -302,6 +303,9 @@ extern "C" void app_main(void)
     ImportProvisioningFromSdCard();
 
     LogBootBanner();
+
+    // 闹钟服务：开机即启动，不依赖任何页面（页面没开也能响）
+    AlarmService::Get().Start();
 
     // Launch the application
     auto& app = Application::GetInstance();

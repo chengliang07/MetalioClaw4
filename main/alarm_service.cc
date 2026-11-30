@@ -1,0 +1,347 @@
+#include "alarm_service.h"
+
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+
+#include <driver/gpio.h>
+#include <esp_log.h>
+#include <esp_netif_sntp.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "application.h"
+#include "assets/lang_config.h"
+#include "boards/common/board.h"
+#include "display/display.h"
+#include "settings.h"
+
+#define TAG "Alarm"
+
+namespace {
+constexpr int kMaxAlarms = 8;
+constexpr int64_t kValidEpoch = 1700000000LL;  // 2023-11 之后才认为时间有效
+constexpr gpio_num_t kVibrateGpio = GPIO_NUM_22;
+constexpr int kVibrateMs = 1200;
+
+// 震动：直接用 GPIO 拉高，独立任务里做，避免阻塞调用方
+void VibrateTask(void* /*arg*/) {
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << kVibrateGpio;
+    cfg.mode = GPIO_MODE_OUTPUT;
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+    gpio_set_level(kVibrateGpio, 1);
+    vTaskDelay(pdMS_TO_TICKS(kVibrateMs));
+    gpio_set_level(kVibrateGpio, 0);
+    vTaskDelete(nullptr);
+}
+
+std::string FormatClock(int64_t epoch) {
+    time_t t = static_cast<time_t>(epoch);
+    struct tm tm_local = {};
+    localtime_r(&t, &tm_local);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", tm_local.tm_hour,
+                  tm_local.tm_min);
+    return std::string(buf);
+}
+}  // namespace
+
+AlarmService& AlarmService::Get() {
+    static AlarmService instance;
+    return instance;
+}
+
+int64_t AlarmService::NowEpoch() { return static_cast<int64_t>(time(nullptr)); }
+
+int AlarmService::DayIndex(int64_t epoch) {
+    return static_cast<int>(epoch / 86400);
+}
+
+bool AlarmService::TimeSynced() const {
+    return NowEpoch() >= kValidEpoch;
+}
+
+void AlarmService::StartTimeSync() {
+    if (sntp_started_) {
+        return;
+    }
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    cfg.start = true;
+    esp_err_t err = esp_netif_sntp_init(&cfg);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        sntp_started_ = true;
+        ESP_LOGI(TAG, "SNTP started (ntp.aliyun.com)");
+    } else {
+        ESP_LOGW(TAG, "SNTP init failed: %s", esp_err_to_name(err));
+    }
+}
+
+void AlarmService::Start() {
+    if (started_) {
+        return;
+    }
+    started_ = true;
+
+    // 时区必须是东八区，否则 localtime() 按 UTC 算，
+    // 用户说"早上七点"会被当成 UTC 7:00（= 北京时间 15:00）。
+    setenv("TZ", "CST-8", 1);
+    tzset();
+
+    Load();
+    StartTimeSync();
+
+    const esp_timer_create_args_t args = {
+        .callback = [](void*) { AlarmService::Get().Tick(); },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "alarm_tick",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_handle_t timer = nullptr;
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_periodic(timer, 1000 * 1000);  // 1s
+        ESP_LOGI(TAG, "alarm tick started, %u alarm(s) loaded",
+                 static_cast<unsigned>(alarms_.size()));
+    }
+}
+
+void AlarmService::Load() {
+    alarms_.clear();
+    Settings settings("alarm", false);
+    next_id_ = settings.GetInt("next_id", 1);
+    for (int i = 0; i < kMaxAlarms; ++i) {
+        char key[8];
+        std::snprintf(key, sizeof(key), "a%d", i);
+        std::string raw = settings.GetString(key, "");
+        if (raw.empty()) {
+            continue;
+        }
+        // 格式：id|hour|minute|daily|enabled|at_epoch|label
+        int id = 0, hour = 0, minute = 0, daily = 0, enabled = 1;
+        long long at = 0;
+        char label[96] = {0};
+        if (std::sscanf(raw.c_str(), "%d|%d|%d|%d|%d|%lld|%95[^|]", &id, &hour,
+                        &minute, &daily, &enabled, &at, label) < 6) {
+            continue;
+        }
+        Alarm alarm;
+        alarm.id = id;
+        alarm.hour = hour;
+        alarm.minute = minute;
+        alarm.daily = daily != 0;
+        alarm.enabled = enabled != 0;
+        alarm.at_epoch = static_cast<int64_t>(at);
+        alarm.label = label;
+        alarms_.push_back(alarm);
+    }
+}
+
+void AlarmService::Save() const {
+    Settings settings("alarm", true);
+    settings.SetInt("next_id", next_id_);
+    for (int i = 0; i < kMaxAlarms; ++i) {
+        char key[8];
+        std::snprintf(key, sizeof(key), "a%d", i);
+        if (i < static_cast<int>(alarms_.size())) {
+            const Alarm& a = alarms_[i];
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%lld|%s", a.id, a.hour,
+                          a.minute, a.daily ? 1 : 0, a.enabled ? 1 : 0,
+                          static_cast<long long>(a.at_epoch), a.label.c_str());
+            settings.SetString(key, buf);
+        } else {
+            settings.EraseKey(key);
+        }
+    }
+    Settings::Flush(800);
+}
+
+bool AlarmService::ComputeDailyNext(int hour, int minute, int64_t* out_epoch) {
+    time_t now = static_cast<time_t>(NowEpoch());
+    struct tm tm_next = {};
+    localtime_r(&now, &tm_next);
+    tm_next.tm_hour = hour;
+    tm_next.tm_min = minute;
+    tm_next.tm_sec = 0;
+    time_t candidate = mktime(&tm_next);
+    if (candidate <= now) {
+        tm_next.tm_mday += 1;
+        tm_next.tm_hour = hour;
+        tm_next.tm_min = minute;
+        tm_next.tm_sec = 0;
+        candidate = mktime(&tm_next);
+    }
+    if (candidate <= now) {
+        return false;
+    }
+    *out_epoch = static_cast<int64_t>(candidate);
+    return true;
+}
+
+int AlarmService::SetAfterMinutes(int minutes, const std::string& label,
+                                  int64_t* trigger_epoch) {
+    if (minutes <= 0 || minutes > 24 * 60) {
+        return -1;
+    }
+    if (!TimeSynced()) {
+        return -1;
+    }
+    if (static_cast<int>(alarms_.size()) >= kMaxAlarms) {
+        return -1;
+    }
+    Alarm alarm;
+    alarm.id = next_id_++;
+    alarm.at_epoch = NowEpoch() + static_cast<int64_t>(minutes) * 60;
+    alarm.daily = false;
+    alarm.label = label.empty() ? "时间到了" : label;
+    time_t t = static_cast<time_t>(alarm.at_epoch);
+    struct tm tm_local = {};
+    localtime_r(&t, &tm_local);
+    alarm.hour = tm_local.tm_hour;
+    alarm.minute = tm_local.tm_min;
+    alarms_.push_back(alarm);
+    Save();
+    if (trigger_epoch != nullptr) {
+        *trigger_epoch = alarm.at_epoch;
+    }
+    ESP_LOGI(TAG, "set relative alarm id=%d in %d min at %s", alarm.id, minutes,
+             FormatClock(alarm.at_epoch).c_str());
+    return alarm.id;
+}
+
+int AlarmService::SetAtTime(int hour, int minute, bool daily,
+                            const std::string& label, int64_t* trigger_epoch) {
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        return -1;
+    }
+    if (!TimeSynced()) {
+        return -1;
+    }
+    if (static_cast<int>(alarms_.size()) >= kMaxAlarms) {
+        return -1;
+    }
+    int64_t next = 0;
+    if (!ComputeDailyNext(hour, minute, &next)) {
+        return -1;
+    }
+    Alarm alarm;
+    alarm.id = next_id_++;
+    alarm.hour = hour;
+    alarm.minute = minute;
+    alarm.daily = daily;
+    alarm.at_epoch = next;
+    alarm.label = label.empty() ? "时间到了" : label;
+    alarms_.push_back(alarm);
+    Save();
+    if (trigger_epoch != nullptr) {
+        *trigger_epoch = next;
+    }
+    ESP_LOGI(TAG, "set %s alarm id=%d at %02d:%02d (next %s)",
+             daily ? "daily" : "once", alarm.id, hour, minute,
+             FormatClock(next).c_str());
+    return alarm.id;
+}
+
+bool AlarmService::Cancel(int id, int* cancelled_count) {
+    int count = 0;
+    if (id <= 0) {
+        count = static_cast<int>(alarms_.size());
+        alarms_.clear();
+    } else {
+        for (auto it = alarms_.begin(); it != alarms_.end();) {
+            if (it->id == id) {
+                it = alarms_.erase(it);
+                ++count;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (count > 0) {
+        Save();
+    }
+    if (cancelled_count != nullptr) {
+        *cancelled_count = count;
+    }
+    return count > 0;
+}
+
+std::string AlarmService::Describe() const {
+    if (alarms_.empty()) {
+        return "当前没有闹钟。";
+    }
+    std::string out = "当前闹钟：";
+    for (const auto& a : alarms_) {
+        char buf[160];
+        if (a.daily) {
+            std::snprintf(buf, sizeof(buf), "\n- #%d 每天 %02d:%02d %s", a.id,
+                          a.hour, a.minute, a.label.c_str());
+        } else {
+            std::snprintf(buf, sizeof(buf), "\n- #%d %s %s", a.id,
+                          FormatClock(a.at_epoch).c_str(), a.label.c_str());
+        }
+        out += buf;
+    }
+    return out;
+}
+
+void AlarmService::Tick() {
+    if (alarms_.empty()) {
+        return;
+    }
+    if (!TimeSynced()) {
+        StartTimeSync();
+        return;
+    }
+    const int64_t now = NowEpoch();
+    bool changed = false;
+    for (auto it = alarms_.begin(); it != alarms_.end();) {
+        Alarm& alarm = *it;
+        if (!alarm.enabled || now < alarm.at_epoch) {
+            ++it;
+            continue;
+        }
+        Fire(alarm);
+        if (alarm.daily) {
+            int64_t next = 0;
+            if (ComputeDailyNext(alarm.hour, alarm.minute, &next)) {
+                alarm.at_epoch = next;
+            } else {
+                alarm.at_epoch = now + 86400;
+            }
+            alarm.last_fired_day = DayIndex(now);
+            changed = true;
+            ++it;
+        } else {
+            it = alarms_.erase(it);
+            changed = true;
+        }
+    }
+    if (changed) {
+        Save();
+    }
+}
+
+void AlarmService::Fire(const Alarm& alarm) {
+    ESP_LOGI(TAG, "FIRE id=%d label=%s", alarm.id, alarm.label.c_str());
+
+    // 屏幕卡片：不走具体页面，HomeScreen / 当前页面顶部通知即可
+    auto display = Board::GetInstance().GetDisplay();
+    if (display != nullptr) {
+        std::string text = "⏰ " + alarm.label;
+        display->ShowNotification(text, 15000);
+        display->SetChatMessage("assistant", text.c_str());
+    }
+
+    // 本地提示音：不依赖网络
+    Application::GetInstance().GetAudioService().PlaySound(
+        Lang::Sounds::OGG_EXCLAMATION);
+
+    // 震动：音量 0 或静音时也能感知
+    xTaskCreate(VibrateTask, "alarm_vib", 2048, nullptr, 4, nullptr);
+}
