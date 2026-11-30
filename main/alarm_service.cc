@@ -391,11 +391,20 @@ void AlarmService::FireNow(const std::string& label) {
         display->SetChatMessage("assistant", text.c_str());
     }
 
-    // 本地提示音：不依赖网络
-    Application::GetInstance().GetAudioService().PlaySound(
-        Lang::Sounds::OGG_EXCLAMATION);
+    auto codec = Board::GetInstance().GetAudioCodec();
+    ESP_LOGI(TAG, "fire audio: codec=%d enabled=%d volume=%d",
+             codec != nullptr ? 1 : 0, codec != nullptr ? (codec->output_enabled() ? 1 : 0) : -1,
+             codec != nullptr ? codec->output_volume() : -1);
 
-    // 震动：音量 0 或静音时也能感知
+    // 连续 3 次提示音：单次太短容易被忽略；也避免音量很低时完全听不到
+    auto& audio = Application::GetInstance().GetAudioService();
+    for (int i = 0; i < 3; ++i) {
+        audio.PlaySound(Lang::Sounds::OGG_EXCLAMATION);
+        vTaskDelay(pdMS_TO_TICKS(700));
+    }
+    ESP_LOGI(TAG, "fire audio: played 3 beeps");
+
+    // 震动分三段，音量 0 或静音时也能感知
     xTaskCreate(VibrateTask, "alarm_vib", 3072, nullptr, 4, nullptr);
 }
 
