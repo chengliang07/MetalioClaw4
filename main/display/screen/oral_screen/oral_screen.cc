@@ -624,13 +624,18 @@ bool post_ui(uint32_t session, State state, const char* status,
                 // 旧逻辑会把最后整句直接丢掉（屏幕上少一句）。补一条独立
                 // 气泡，比吞掉整句好。
                 if (!item->close_assistant) return;
+                // 别丢掉已经累积的回答：把它并进这一批，否则新气泡里只剩
+                // 最后一小段，屏幕上就是“AI 字幕不完整”。
+                {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    if (!s_answer.empty()) {
+                        item->append = s_answer + item->append;
+                        s_answer.clear();
+                    }
+                }
                 s_text = nullptr;
                 s_text_bubble = nullptr;
                 s_assistant_row = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(s_text_mutex);
-                    s_answer.clear();
-                }
             }
             if (item->append.empty() || s_chat == nullptr) return;
             if (item->append_user && item->role == BubbleRole::User &&
