@@ -57,6 +57,9 @@
 #include "pin_test_screen/pin_test_screen.h"
 #include "test_screen/test_screen.h"
 #include "sd_card_screen/sd_card_screen.h"
+#include "checkin_screen/checkin_screen.h"
+#include "math_screen/math_screen.h"
+#include "plan_screen/plan_screen.h"
 #include "theme_screen/theme_screen.h"
 #include "info_screen/info_screen.h"
 #include "theme_manager.h"
@@ -249,6 +252,33 @@ void digital_people_lifecycle_cb(screen_lifecycle_event_t event) {
 // SD 卡生命周期：转发给 SdCardScreen::LifecycleCallback。
 // LOAD 时挂载 SD 卡并刷新文件列表，UNLOAD 时安全卸载 SD 卡、
 // 断电省电。
+void plan_lifecycle_cb(screen_lifecycle_event_t event) {
+    PwrKey_OnScreenLifecycle("plan", event);
+    if (event == SCREEN_LIFECYCLE_LOAD) {
+        ESP_LOGI(TAG_HOME, "load: plan_screen");
+    } else {
+        ESP_LOGI(TAG_HOME, "unload: plan_screen");
+    }
+    PlanScreen::LifecycleCallback(event);
+}
+void math_lifecycle_cb(screen_lifecycle_event_t event) {
+    PwrKey_OnScreenLifecycle("math", event);
+    if (event == SCREEN_LIFECYCLE_LOAD) {
+        ESP_LOGI(TAG_HOME, "load: math_screen");
+    } else {
+        ESP_LOGI(TAG_HOME, "unload: math_screen");
+    }
+    MathScreen::LifecycleCallback(event);
+}
+void checkin_lifecycle_cb(screen_lifecycle_event_t event) {
+    PwrKey_OnScreenLifecycle("checkin", event);
+    if (event == SCREEN_LIFECYCLE_LOAD) {
+        ESP_LOGI(TAG_HOME, "load: checkin_screen");
+    } else {
+        ESP_LOGI(TAG_HOME, "unload: checkin_screen");
+    }
+    CheckinScreen::LifecycleCallback(event);
+}
 void sd_card_lifecycle_cb(screen_lifecycle_event_t event) {
     PwrKey_OnScreenLifecycle("sd_card", event);
     if (event == SCREEN_LIFECYCLE_LOAD) {
@@ -677,6 +707,33 @@ void LaunchMagnet(screen_lifecycle_cb_t lifecycle_cb) {
     }
 }
 
+void LaunchPlan(screen_lifecycle_cb_t lifecycle_cb) {
+    lv_obj_t* old_scr = lv_screen_active();
+    lv_obj_t* app = PlanScreen::Create(old_scr);
+    screen_attach_lifecycle(app, lifecycle_cb);
+    lv_screen_load(app);
+    if (old_scr != nullptr && old_scr != app) {
+        lv_obj_delete_async(old_scr);
+    }
+}
+void LaunchMath(screen_lifecycle_cb_t lifecycle_cb) {
+    lv_obj_t* old_scr = lv_screen_active();
+    lv_obj_t* app = MathScreen::Create(old_scr);
+    screen_attach_lifecycle(app, lifecycle_cb);
+    lv_screen_load(app);
+    if (old_scr != nullptr && old_scr != app) {
+        lv_obj_delete_async(old_scr);
+    }
+}
+void LaunchCheckin(screen_lifecycle_cb_t lifecycle_cb) {
+    lv_obj_t* old_scr = lv_screen_active();
+    lv_obj_t* app = CheckinScreen::Create(old_scr);
+    screen_attach_lifecycle(app, lifecycle_cb);
+    lv_screen_load(app);
+    if (old_scr != nullptr && old_scr != app) {
+        lv_obj_delete_async(old_scr);
+    }
+}
 void LaunchSdCard(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* app = SdCardScreen::Create();
@@ -985,6 +1042,9 @@ constexpr ModuleEntry kModules[] = {
     {"settings",   LaunchSettings,   settings_lifecycle_cb},
     {"wifi",       LaunchWifi,       wifi_lifecycle_cb},
     {"sd",         LaunchSdCard,     sd_card_lifecycle_cb},
+    {"checkin",    LaunchCheckin,    checkin_lifecycle_cb},
+    {"math",       LaunchMath,       math_lifecycle_cb},
+    {"plan",       LaunchPlan,       plan_lifecycle_cb},
     {"theme",      LaunchTheme,      theme_lifecycle_cb},
 };
 
