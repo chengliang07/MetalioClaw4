@@ -62,7 +62,11 @@ constexpr uint32_t kColorText = 0xF8FAFC;
 constexpr uint32_t kColorSubtle = 0x94A3B8;
 constexpr uint32_t kColorDanger = 0xF87171;
 constexpr uint32_t kColorDone = 0x4ADE80;
-// 三档语速：0.8 慢速、1.0 原速、1.2 快速。
+// 列表筛选：数学 / 英语 / 其余都归到读书。
+enum class PodcastCategory { Math = 0, English = 1, Reading = 2 };
+constexpr size_t kCategoryCount = 3;
+PodcastCategory s_category = PodcastCategory::Reading;
+// 单个倍速按钮：点一下在 0.8 / 1.0 / 1.2 之间轮播。
 constexpr float kSpeedOptions[] = {0.8f, 1.0f, 1.2f};
 constexpr size_t kSpeedOptionCount =
     sizeof(kSpeedOptions) / sizeof(kSpeedOptions[0]);
@@ -76,8 +80,10 @@ struct PodcastUi {
     lv_obj_t* stop_btn = nullptr;
     lv_obj_t* progress = nullptr;
     lv_obj_t* time_label = nullptr;
-    lv_obj_t* speed_btn[kSpeedOptionCount] = {};
-    lv_obj_t* speed_label[kSpeedOptionCount] = {};
+    lv_obj_t* category_btn[kCategoryCount] = {};
+    lv_obj_t* category_label[kCategoryCount] = {};
+    lv_obj_t* speed_btn = nullptr;
+    lv_obj_t* speed_label = nullptr;
     lv_timer_t* progress_timer = nullptr;
 };
 
@@ -297,6 +303,8 @@ void SetStatusDirect(const char* text);
 void StartLoadWorker(bool manual_refresh = false);
 void OnRefreshClicked(lv_event_t* event);
 void ArmClickWatchdog();
+void RebuildList();
+PodcastCategory CategoryForTitle(const std::string& title);
 
 uint32_t CurrentSession() {
     return s_session.load(std::memory_order_relaxed);
@@ -648,39 +656,67 @@ void OnProgressReleased(lv_event_t* event) {
     SetStatusDirect(I18n::T("正在跳转..."));
 }
 
-// 三档语速按钮的选中态：当前档位用实色强调，其余保持暗色。
-void ApplySpeedUi() {
-    const float speed = PodcastPlayer::GetSpeed();
-    for (size_t i = 0; i < kSpeedOptionCount; ++i) {
-        const bool active =
-            speed > kSpeedOptions[i] - 0.001f && speed < kSpeedOptions[i] + 0.001f;
-        if (s_ui.speed_btn[i] != nullptr) {
+// 分类按钮的选中态：当前分类用强调色，其余保持暗色。
+void ApplyCategoryUi() {
+    for (size_t i = 0; i < kCategoryCount; ++i) {
+        const bool active = static_cast<size_t>(s_category) == i;
+        if (s_ui.category_btn[i] != nullptr) {
             lv_obj_set_style_bg_color(
-                s_ui.speed_btn[i],
+                s_ui.category_btn[i],
                 lv_color_hex(active ? kColorAccentDeep : 0x1F2A3E), LV_PART_MAIN);
         }
-        if (s_ui.speed_label[i] != nullptr) {
+        if (s_ui.category_label[i] != nullptr) {
             lv_obj_set_style_text_color(
-                s_ui.speed_label[i],
+                s_ui.category_label[i],
                 lv_color_hex(active ? 0xFFFFFF : kColorSubtle), LV_PART_MAIN);
         }
     }
 }
 
-void OnSpeedClicked(lv_event_t* event) {
+void OnCategoryClicked(lv_event_t* event) {
     const auto index = static_cast<size_t>(
         reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-    if (index >= kSpeedOptionCount) {
+    if (index >= kCategoryCount) {
         return;
     }
-    PodcastPlayer::SetSpeed(kSpeedOptions[index]);
-    ApplySpeedUi();
+    const auto next = static_cast<PodcastCategory>(index);
+    if (next == s_category) {
+        return;
+    }
+    s_category = next;
+    ApplyCategoryUi();
+    RebuildList();
+    SetStatusDirect(I18n::T("选择节目开始收听"));
 }
 
 void SetStatusDirect(const char* text) {
     if (s_ui.status != nullptr) {
         lv_label_set_text(s_ui.status, text != nullptr ? text : "");
     }
+}
+
+// 单按钮倍速：显示当前档位，点一次切到下一档。
+void UpdateSpeedUi() {
+    if (s_ui.speed_label == nullptr) {
+        return;
+    }
+    char text[16] = {};
+    std::snprintf(text, sizeof(text), "%.1fx",
+                  static_cast<double>(PodcastPlayer::GetSpeed()));
+    lv_label_set_text(s_ui.speed_label, text);
+}
+
+void OnSpeedClicked(lv_event_t* /*event*/) {
+    const float current = PodcastPlayer::GetSpeed();
+    size_t index = 0;
+    for (size_t i = 0; i < kSpeedOptionCount; ++i) {
+        if (current <= kSpeedOptions[i] + 0.01f) {
+            index = i;
+            break;
+        }
+    }
+    PodcastPlayer::SetSpeed(kSpeedOptions[(index + 1) % kSpeedOptionCount]);
+    UpdateSpeedUi();
 }
 
 lv_obj_t* CreateActionButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
@@ -977,10 +1013,13 @@ void PrefetchFirstPlayUrl() {
     arg->session = CurrentSession();
     arg->generation =
         s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const size_t count =
-        s_items.size() < kPrefetchCount ? s_items.size() : kPrefetchCount;
-    arg->ids.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
+    // 只预取当前分类下可见的前几集（别的分类点了也看不到）。
+    arg->ids.reserve(kPrefetchCount);
+    for (size_t i = 0; i < s_items.size() && arg->ids.size() < kPrefetchCount;
+         ++i) {
+        if (CategoryForTitle(s_items[i].title) != s_category) {
+            continue;
+        }
         arg->ids.push_back(s_items[i].id);
     }
     if (CreatePsramTask(PrefetchFirstPlayUrlWorker, "podcast_prefetch", 12288, arg,
@@ -1045,26 +1084,34 @@ lv_obj_t* CreatePillButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
 
 // ---- 列表头像图标 ---------------------------------------------------------
 // 数学=圆规、英语=地球、教育/家庭=大人带小孩，其余一律书本（讲书/读书类都适用）。
-enum class PodcastAvatar { Book, Compass, Globe, Family };
+enum class PodcastAvatar { Book, Compass, Globe };
 
-PodcastAvatar AvatarForTitle(const std::string& title) {
+// 分类规则：含数学 -> 数学；含英语/英文 -> 英语；其余一律读书。
+PodcastCategory CategoryForTitle(const std::string& title) {
     if (title.find("数学") != std::string::npos ||
         title.find("Math") != std::string::npos ||
         title.find("math") != std::string::npos) {
-        return PodcastAvatar::Compass;
+        return PodcastCategory::Math;
     }
     if (title.find("英语") != std::string::npos ||
         title.find("英文") != std::string::npos ||
         title.find("English") != std::string::npos ||
         title.find("english") != std::string::npos) {
-        return PodcastAvatar::Globe;
+        return PodcastCategory::English;
     }
-    if (title.find("教育") != std::string::npos ||
-        title.find("家庭") != std::string::npos ||
-        title.find("亲子") != std::string::npos) {
-        return PodcastAvatar::Family;
+    return PodcastCategory::Reading;
+}
+
+PodcastAvatar AvatarForTitle(const std::string& title) {
+    switch (CategoryForTitle(title)) {
+        case PodcastCategory::Math:
+            return PodcastAvatar::Compass;
+        case PodcastCategory::English:
+            return PodcastAvatar::Globe;
+        case PodcastCategory::Reading:
+        default:
+            return PodcastAvatar::Book;
     }
-    return PodcastAvatar::Book;
 }
 
 void CreateFontAwesomeIcon(lv_obj_t* parent, const char* utf8) {
@@ -1090,23 +1137,6 @@ void CreateBookIcon(lv_obj_t* parent) {
         lv_obj_set_style_bg_color(page, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(page, LV_OPA_COVER, LV_PART_MAIN);
     }
-}
-
-// 家庭教育：字体里没有"大人拉小孩"，用一大一小两个人形拼出来。
-void CreateFamilyIcon(lv_obj_t* parent) {
-    lv_obj_t* adult = lv_label_create(parent);
-    lv_label_set_text(adult, "\xEF\x80\x87");
-    lv_obj_set_style_text_font(adult, &font_awesome_30_4, LV_PART_MAIN);
-    lv_obj_set_style_text_color(adult, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_set_pos(adult, 5, 11);
-    screen_make_input_passive(adult);
-
-    lv_obj_t* child = lv_label_create(parent);
-    lv_label_set_text(child, "\xEF\x80\x87");
-    lv_obj_set_style_text_font(child, &font_awesome_20_4, LV_PART_MAIN);
-    lv_obj_set_style_text_color(child, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_set_pos(child, 33, 26);
-    screen_make_input_passive(child);
 }
 
 // 空列表 / 加载失败：居中提示 + 刷新按钮，避免用户卡在“暂无节目”无路可走。
@@ -1163,8 +1193,13 @@ void RebuildList() {
         return;
     }
 
+    size_t visible_count = 0;
     for (size_t index = 0; index < s_items.size(); ++index) {
         const PodcastItem& item = s_items[index];
+        if (CategoryForTitle(item.title) != s_category) {
+            continue;
+        }
+        ++visible_count;
         const bool is_current = !s_current_podcast_id.empty() &&
                                 item.id == s_current_podcast_id &&
                                 (s_playing || s_paused ||
@@ -1211,9 +1246,6 @@ void RebuildList() {
             case PodcastAvatar::Globe:
                 CreateFontAwesomeIcon(avatar, "\xEF\x82\xAC");  // 地球
                 break;
-            case PodcastAvatar::Family:
-                CreateFamilyIcon(avatar);
-                break;
             case PodcastAvatar::Book:
                 CreateBookIcon(avatar);
                 break;
@@ -1258,7 +1290,12 @@ void RebuildList() {
             screen_make_input_passive(badge);
         }
     }
-    // 列表刷新后后台预取第一条播放地址，点击时直接命中缓存。
+    if (visible_count == 0) {
+        // 当前分类没有节目：给出空态和刷新入口，而不是一片空白。
+        BuildEmptyState();
+        return;
+    }
+    // 列表刷新后后台预取当前分类第一条的播放地址，点击时直接命中缓存。
     PrefetchFirstPlayUrl();
 }
 
@@ -1694,19 +1731,24 @@ lv_obj_t* PodcastScreen::Create(lv_obj_t* return_screen) {
     lv_obj_align(s_ui.time_label, LV_ALIGN_TOP_RIGHT, -64, 606);
     screen_make_input_passive(s_ui.time_label);
 
-    // 语速三档：0.8x / 1.0x / 1.2x，点哪个就是哪个，不再循环切换。
-    for (size_t i = 0; i < kSpeedOptionCount; ++i) {
-        char text[16] = {};
-        std::snprintf(text, sizeof(text), "%.1fx",
-                      static_cast<double>(kSpeedOptions[i]));
+    // 分类筛选三档：数学 / 英语 / 读书（其余都归读书），点哪个就筛哪个。
+    static constexpr const char* kCategoryText[kCategoryCount] = {"数学", "英语",
+                                                                  "读书"};
+    for (size_t i = 0; i < kCategoryCount; ++i) {
         lv_obj_t* button = CreateActionButton(
-            screen, 24 + static_cast<int32_t>(i) * 82, 648, 76, 48, text,
-            OnSpeedClicked,
+            screen, 24 + static_cast<int32_t>(i) * 72, 652, 68, 44,
+            I18n::T(kCategoryText[i]), OnCategoryClicked,
             reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
-        s_ui.speed_btn[i] = button;
-        s_ui.speed_label[i] = lv_obj_get_child(button, 0);
+        s_ui.category_btn[i] = button;
+        s_ui.category_label[i] = lv_obj_get_child(button, 0);
     }
-    ApplySpeedUi();
+    ApplyCategoryUi();
+
+    // 倍速放在分类右边，占一个位置，点一次轮播 0.8 / 1.0 / 1.2。
+    s_ui.speed_btn = CreateActionButton(screen, 248, 652, 60, 44, "1.0x",
+                                        OnSpeedClicked);
+    s_ui.speed_label = lv_obj_get_child(s_ui.speed_btn, 0);
+    UpdateSpeedUi();
 
     s_ui.progress_timer = lv_timer_create(OnProgressTimer, 500, nullptr);
 
