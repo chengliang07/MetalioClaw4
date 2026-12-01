@@ -1,4 +1,4 @@
-﻿# 在任意 worktree 里编译：自动设置 IDF 环境并启用 ccache。
+# 在任意 worktree 里编译：自动设置 IDF 环境并启用 ccache。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
@@ -27,6 +27,10 @@ try {
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    # 每次编译前重跑 CMake 配置：main/CMakeLists.txt 里的 APP_GIT_COMMIT 是在配置阶段
+    # 执行 git rev-parse 得到的，增量编译不重跑配置就会把旧提交号编进固件，
+    # 导致设备启动日志/版本显示停留在很久以前（2026-12-01 已因此误判"改动没烧上去"）。
+    & $python -u $idfPy reconfigure 2>&1 | Out-Null
     & $python -u $idfPy -DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON --ccache build 2>&1 |
         Tee-Object -FilePath (Join-Path $repoRoot 'build.log') | Out-Null
     $code = $LASTEXITCODE
