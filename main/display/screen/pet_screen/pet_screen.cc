@@ -188,6 +188,8 @@ uint32_t s_reply_until_ms = 0;
 DeviceState s_voice_state = kDeviceStateUnknown;
 bool s_voice_enabled = false;
 bool s_voice_paused_for_menu = false;
+// 是否应该停在那 6 格「丢」弹窗上（从弹窗进过应用后为 true）
+bool s_menu_wanted = false;
 // 哈欠动画：睁眼半闭 → 张大嘴 → 收回去；要睡了就在收尾时直接睡。
 int s_yawn_step = 0;
 lv_timer_t* s_yawn_timer = nullptr;
@@ -1517,6 +1519,7 @@ void OnMenuEntryClicked(lv_event_t* event) {
         lv_event_get_user_data(event)));
     // 要跳去别的应用了：不要恢复语音，交给页面 unload 收尾。
     s_voice_paused_for_menu = false;
+    s_menu_wanted = true;
     lv_async_call(CloseMenuAsync, nullptr);
     switch (action) {
         case MenuAction::English:
@@ -1543,6 +1546,8 @@ void OnMenuEntryClicked(lv_event_t* event) {
 }
 
 void OnMenuBackdropClicked(lv_event_t* /*event*/) {
+    // 用户自己点掉弹窗：以后返回就停在猫头鹰本体。
+    s_menu_wanted = false;
     lv_async_call(CloseMenuAsync, nullptr);
 }
 
@@ -1930,6 +1935,10 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         } else {
             StartWorker(RequestKind::Load);
         }
+        // 从某个丢返回时，默认回到 6 个丢的弹窗，而不是猫头鹰本体。
+        if (s_menu_wanted && s_ui.menu == nullptr) {
+            BuildMenu();
+        }
         // 放在 SetState 之后：语音提示会覆盖掉“加载中”等旧状态文案。
         StartVoiceUi();
     } else {
@@ -1938,12 +1947,7 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_busy.store(false, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-        // 从弹窗点进应用后，返回时要看到猫头鹰，不能还停在那 6 格弹窗上。
-        if (s_ui.menu != nullptr) {
-            lv_obj_delete(s_ui.menu);
-            s_ui.menu = nullptr;
-        }
-        s_voice_paused_for_menu = false;
+        // 从弹窗点进应用后，返回时还要停在那 6 格弹窗上，所以这里保留菜单。
         StopVoiceUi();
         StopIdleTimer();
     }
