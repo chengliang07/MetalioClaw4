@@ -634,8 +634,17 @@ bool post_ui(uint32_t session, State state, const char* status,
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     if (item->append_user) {
                         s_user_text += item->append;
-                    } else {
+                    } else if (item->turn == s_ui_turn) {
+                        // 同一轮：服务端给的是全量快照（ASR 会回头修订），直接替换。
                         s_user_text = item->append;
+                    } else if (s_user_text.rfind(item->append, 0) == 0) {
+                        // 新快照包含旧文本：用新的。
+                        s_user_text = item->append;
+                    } else {
+                        // 不同轮但时间极近：VAD 把一句长话拆成了两段，
+                        // 不能拿后半段覆盖前半段，拼起来才完整。
+                        s_user_text += " ";
+                        s_user_text += item->append;
                     }
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
                     resize_bubble(s_user_text_bubble, s_user_text_label,
