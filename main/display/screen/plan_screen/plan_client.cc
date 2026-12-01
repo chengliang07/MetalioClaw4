@@ -306,6 +306,31 @@ bool PlanClient::AddTasks(const std::vector<std::string>& texts,
     return true;
 }
 
+bool PlanClient::UpdateText(const std::string& id, const std::string& text,
+                            std::string& error) {
+    error.clear();
+    if (id.empty() || text.empty()) {
+        error = "没有要修改的内容";
+        return false;
+    }
+    std::string token;
+    if (!LoadDeviceToken(token, error)) {
+        return false;
+    }
+    cJSON* payload = cJSON_CreateObject();
+    cJSON_AddStringToObject(payload, "text", text.c_str());
+    char* raw = cJSON_PrintUnformatted(payload);
+    std::string content = raw != nullptr ? raw : "{}";
+    cJSON_free(raw);
+    cJSON_Delete(payload);
+
+    std::string body;
+    int status = 0;
+    const std::string path = "/api/device/v1/plan/tasks/" + UrlEncode(id);
+    return HttpRequest("PATCH", path, token, "application/json",
+                       std::move(content), body, status, error);
+}
+
 bool PlanClient::SetDone(const std::string& id, bool done,
                          std::string& error) {
     error.clear();

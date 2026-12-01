@@ -14,6 +14,8 @@ public:
     static void ShowUserText(const char* text);
     static void ShowAssistantText(const char* text);
     static void ClearText();
+    // 在对话框里给一句提示（临时状态文案），供其它页面跳转过来时使用。
+    static void ShowHint(const char* text);
 
     // 语音触发的动作：stomp / bow / turn / hop / wave / stretch / sleep /
     // heart / wink。任意线程可调用，内部投递到 LVGL 线程执行。

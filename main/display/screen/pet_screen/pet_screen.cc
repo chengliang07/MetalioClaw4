@@ -1906,6 +1906,14 @@ void PetScreen::ShowAssistantText(const char* text) {
     NoteAssistantText(text);
 }
 
+void PetScreen::ShowHint(const char* text) {
+    if (!s_screen_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    SetStatus(text != nullptr ? text : "");
+    UpdateBubble();
+}
+
 void PetScreen::ClearText() {
     if (!IsActive()) {
         return;
