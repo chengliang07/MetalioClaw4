@@ -1879,6 +1879,12 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_busy.store(false, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        // 从弹窗点进应用后，返回时要看到猫头鹰，不能还停在那 6 格弹窗上。
+        if (s_ui.menu != nullptr) {
+            lv_obj_delete(s_ui.menu);
+            s_ui.menu = nullptr;
+        }
+        s_voice_paused_for_menu = false;
         StopVoiceUi();
         StopIdleTimer();
     }

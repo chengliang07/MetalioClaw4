@@ -40,7 +40,15 @@ struct Ui {
     lv_obj_t* status = nullptr;
     lv_obj_t* pending_btn = nullptr;
     lv_obj_t* done_btn = nullptr;
+    lv_obj_t* confirm = nullptr;
 };
+
+// 确认弹窗状态：待确认的行与目标状态。
+size_t s_confirm_index = 0;
+bool s_confirm_target = false;
+// 后台自动刷新：进页面就先刷，之后每 30 秒静默刷一次。
+lv_timer_t* s_refresh_timer = nullptr;
+constexpr uint32_t kAutoRefreshMs = 30000;
 
 Filter s_filter = Filter::Pending;
 
@@ -74,6 +82,12 @@ void StartFetch();
 void StartCheck(size_t index, bool done);
 
 void OnToggleClicked(lv_event_t* event);
+void OnConfirmOk(lv_event_t* event);
+void OnConfirmCancel(lv_event_t* event);
+void CloseConfirm();
+void ShowConfirm(size_t index, bool target_done);
+void StartRefreshTimer();
+void StopRefreshTimer();
 void OnPendingFilterClicked(lv_event_t* event);
 void OnDoneFilterClicked(lv_event_t* event);
 void OnBackClicked(lv_event_t* event);
@@ -265,7 +279,9 @@ void StartFetch() {
     if (s_busy.exchange(true)) {
         return;
     }
-    SetStatus(I18n::T("加载打卡任务..."));
+    if (s_tasks.empty()) {
+        SetStatus(I18n::T("加载打卡任务..."));
+    }
 
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
@@ -349,12 +365,136 @@ void OnToggleClicked(lv_event_t* event) {
     if (index >= s_tasks.size()) {
         return;
     }
-    // 先本地更新（乐观），再写回后台；失败会回滚。
-    s_tasks[index].done = !s_tasks[index].done;
-    const bool done = s_tasks[index].done;
+    if (s_ui.confirm != nullptr) {
+        return;
+    }
+    // 先打上勾，弹确认；取消会撤回。
+    const bool target = !s_tasks[index].done;
+    s_tasks[index].done = target;
     BuildRows();
     UpdateProgress();
-    StartCheck(index, done);
+    ShowConfirm(index, target);
+}
+
+void CloseConfirm() {
+    if (s_ui.confirm != nullptr) {
+        lv_obj_delete(s_ui.confirm);
+        s_ui.confirm = nullptr;
+    }
+}
+
+void OnConfirmCancel(lv_event_t* /*event*/) {
+    if (s_confirm_index < s_tasks.size()) {
+        s_tasks[s_confirm_index].done = !s_confirm_target;  // 撤回刚才那一下
+        BuildRows();
+        UpdateProgress();
+    }
+    CloseConfirm();
+}
+
+void OnConfirmOk(lv_event_t* /*event*/) {
+    const size_t index = s_confirm_index;
+    const bool target = s_confirm_target;
+    CloseConfirm();
+    if (index >= s_tasks.size()) {
+        return;
+    }
+    BuildRows();
+    UpdateProgress();
+    StartCheck(index, target);
+}
+
+void ShowConfirm(size_t index, bool target_done) {
+    if (s_ui.screen == nullptr) {
+        return;
+    }
+    CloseConfirm();
+    s_confirm_index = index;
+    s_confirm_target = target_done;
+
+    // 透明底：只压一层几乎全透明的遮罩，后面内容照样能看见。
+    lv_obj_t* overlay = lv_obj_create(s_ui.screen);
+    s_ui.confirm = overlay;
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_pos(overlay, 0, 0);
+    lv_obj_set_size(overlay, kPanelSize, kPanelSize);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(overlay, OnConfirmCancel, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t* card = lv_obj_create(overlay);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 560, 260);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x15203A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 24, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(kColorAccent),
+                                  LV_PART_MAIN);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* text = lv_label_create(card);
+    lv_label_set_text(text,
+                      target_done ? I18n::T("确认此项打卡已经完成吗？")
+                                  : I18n::T("确认改回待完成吗？"));
+    lv_obj_set_width(text, 480);
+    lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(text, &font_puhui_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(text, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(text, LV_ALIGN_TOP_MID, 0, 48);
+    screen_make_input_passive(text);
+
+    lv_obj_t* cancel = lv_button_create(card);
+    lv_obj_remove_style_all(cancel);
+    lv_obj_set_size(cancel, 200, 72);
+    lv_obj_set_pos(cancel, 40, 164);
+    lv_obj_set_style_bg_color(cancel, lv_color_hex(0x334155), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(cancel, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(cancel, 18, LV_PART_MAIN);
+    lv_obj_add_event_cb(cancel, OnConfirmCancel, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* cancel_label = lv_label_create(cancel);
+    lv_label_set_text(cancel_label, I18n::T("取消"));
+    lv_obj_set_style_text_font(cancel_label, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cancel_label, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    lv_obj_center(cancel_label);
+
+    lv_obj_t* ok = lv_button_create(card);
+    lv_obj_remove_style_all(ok);
+    lv_obj_set_size(ok, 200, 72);
+    lv_obj_set_pos(ok, 320, 164);
+    lv_obj_set_style_bg_color(ok, lv_color_hex(kColorAccent), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ok, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(ok, 18, LV_PART_MAIN);
+    lv_obj_add_event_cb(ok, OnConfirmOk, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* ok_label = lv_label_create(ok);
+    lv_label_set_text(ok_label, I18n::T("确认"));
+    lv_obj_set_style_text_font(ok_label, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ok_label, lv_color_hex(0xFFFFFF),
+                                LV_PART_MAIN);
+    lv_obj_center(ok_label);
+}
+
+void OnAutoRefresh(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    StartFetch();
+}
+
+void StartRefreshTimer() {
+    StopRefreshTimer();
+    s_refresh_timer = lv_timer_create(OnAutoRefresh, kAutoRefreshMs, nullptr);
+}
+
+void StopRefreshTimer() {
+    if (s_refresh_timer != nullptr) {
+        lv_timer_delete(s_refresh_timer);
+        s_refresh_timer = nullptr;
+    }
 }
 
 void OnRefreshClicked(lv_event_t* /*event*/) {
@@ -403,6 +543,8 @@ void OnScreenUnloaded(lv_event_t* event) {
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_busy.store(false, std::memory_order_release);
+    StopRefreshTimer();
+    CloseConfirm();
 }
 
 void OnScreenDeleted(lv_event_t* event) {
@@ -412,8 +554,7 @@ void OnScreenDeleted(lv_event_t* event) {
     }
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_tasks.clear();
-    s_period = CheckinPeriod{};
+    // 保留 s_tasks / s_period 作为下次进入的缓存，进来先画再刷。
     s_ui = Ui{};
 }
 
@@ -562,8 +703,11 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_filter = Filter::Pending;
         UpdateFilterButtons();
         SetPeriodText(s_period);
+        UpdateProgress();
         BuildRows();
+        // 进来先刷一次，之后每 30 秒静默刷新，别等用户盯着页面自己刷。
         StartFetch();
+        StartRefreshTimer();
     } else {
         ESP_LOGI(TAG, "unload: checkin_screen");
         s_active.store(false, std::memory_order_release);
