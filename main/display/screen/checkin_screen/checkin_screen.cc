@@ -31,12 +31,18 @@ constexpr uint32_t kColorSubtle = 0x94A3B8;
 constexpr uint32_t kColorAccent = 0x60A5FA;
 constexpr uint32_t kColorDone = 0x34D399;
 
+enum class Filter : uint8_t { Pending, Done };
+
 struct Ui {
     lv_obj_t* screen = nullptr;
     lv_obj_t* period = nullptr;
     lv_obj_t* list = nullptr;
     lv_obj_t* status = nullptr;
+    lv_obj_t* pending_btn = nullptr;
+    lv_obj_t* done_btn = nullptr;
 };
+
+Filter s_filter = Filter::Pending;
 
 struct FetchResult {
     uint32_t session = 0;
@@ -68,6 +74,8 @@ void StartFetch();
 void StartCheck(size_t index, bool done);
 
 void OnToggleClicked(lv_event_t* event);
+void OnPendingFilterClicked(lv_event_t* event);
+void OnDoneFilterClicked(lv_event_t* event);
 void OnBackClicked(lv_event_t* event);
 void OnRefreshClicked(lv_event_t* event);
 void OnScreenUnloaded(lv_event_t* event);
@@ -116,17 +124,31 @@ void UpdateProgress() {
     SetStatus(buf);
 }
 
-void StyleCheckCircle(lv_obj_t* circle, bool done) {
+void StyleCheckBox(lv_obj_t* box, bool done) {
     if (done) {
-        lv_obj_set_style_bg_color(circle, lv_color_hex(kColorDone),
+        lv_obj_set_style_bg_color(box, lv_color_hex(kColorDone),
                                   LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_color(circle, lv_color_hex(kColorDone),
+        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_color(box, lv_color_hex(kColorDone),
                                       LV_PART_MAIN);
     } else {
-        lv_obj_set_style_bg_opa(circle, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_color(circle, lv_color_hex(0x475569),
+        lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_border_color(box, lv_color_hex(0x64748B),
                                       LV_PART_MAIN);
+    }
+}
+
+void UpdateFilterButtons() {
+    const bool pending = (s_filter == Filter::Pending);
+    if (s_ui.pending_btn != nullptr) {
+        lv_obj_set_style_bg_color(
+            s_ui.pending_btn,
+            lv_color_hex(pending ? kColorAccent : 0x1E2A45), LV_PART_MAIN);
+    }
+    if (s_ui.done_btn != nullptr) {
+        lv_obj_set_style_bg_color(
+            s_ui.done_btn, lv_color_hex(pending ? 0x1E2A45 : kColorAccent),
+            LV_PART_MAIN);
     }
 }
 
@@ -142,8 +164,14 @@ void BuildRows() {
         return;
     }
 
+    size_t shown = 0;
     for (size_t i = 0; i < s_tasks.size(); ++i) {
         const CheckinTask& task = s_tasks[i];
+        const bool want_done = (s_filter == Filter::Done);
+        if (task.done != want_done) {
+            continue;
+        }
+        ++shown;
         lv_obj_t* card = lv_obj_create(s_ui.list);
         lv_obj_remove_style_all(card);
         lv_obj_set_size(card, 648, 96);
@@ -158,32 +186,32 @@ void BuildRows() {
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
 
-        lv_obj_t* circle = lv_button_create(card);
-        lv_obj_remove_style_all(circle);
-        lv_obj_set_pos(circle, 22, 20);
-        lv_obj_set_size(circle, 56, 56);
-        lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-        lv_obj_set_style_border_width(circle, 2, LV_PART_MAIN);
-        StyleCheckCircle(circle, task.done);
-        lv_obj_add_event_cb(circle, OnToggleClicked, LV_EVENT_CLICKED,
+        // 小方块勾选框：完成后打对勾。
+        lv_obj_t* box = lv_button_create(card);
+        lv_obj_remove_style_all(box);
+        lv_obj_set_pos(box, 24, 28);
+        lv_obj_set_size(box, 40, 40);
+        lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
+        lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
+        StyleCheckBox(box, task.done);
+        lv_obj_add_event_cb(box, OnToggleClicked, LV_EVENT_CLICKED,
                             reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
         if (task.done) {
-            lv_obj_t* dot = lv_obj_create(circle);
-            lv_obj_remove_style_all(dot);
-            lv_obj_set_size(dot, 18, 18);
-            lv_obj_set_style_bg_color(dot, lv_color_hex(kColorBg),
-                                      LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-            lv_obj_center(dot);
+            lv_obj_t* tick = lv_label_create(box);
+            lv_label_set_text(tick, LV_SYMBOL_OK);
+            lv_obj_set_style_text_font(tick, &font_puhui_20_4, LV_PART_MAIN);
+            lv_obj_set_style_text_color(tick, lv_color_hex(kColorBg),
+                                        LV_PART_MAIN);
+            lv_obj_remove_flag(tick, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_center(tick);
         }
 
         lv_obj_t* text = lv_label_create(card);
         lv_label_set_text(text, task.text.c_str());
         lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(text, 96, 32);
-        lv_obj_set_size(text, 480, 32);
-        lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
+        lv_obj_set_pos(text, 84, 26);
+        lv_obj_set_size(text, 500, 44);
+        lv_obj_set_style_text_font(text, &font_puhui_30_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
             text, lv_color_hex(task.done ? kColorSubtle : kColorText),
             LV_PART_MAIN);
@@ -198,6 +226,12 @@ void BuildRows() {
             lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -24, 0);
             lv_obj_remove_flag(tag, LV_OBJ_FLAG_CLICKABLE);
         }
+    }
+
+    if (shown == 0) {
+        SetStatus(s_filter == Filter::Pending
+                      ? I18n::T("没有待完成的打卡")
+                      : I18n::T("还没有已完成的打卡"));
     }
 }
 
@@ -218,8 +252,8 @@ void PostFetch(FetchResult* result) {
                 s_tasks = std::move(resolved->tasks);
                 s_period = resolved->period;
                 SetPeriodText(s_period);
-                BuildRows();
                 UpdateProgress();
+                BuildRows();
             },
             result) != LV_RESULT_OK) {
         s_busy.store(false, std::memory_order_release);
@@ -327,6 +361,20 @@ void OnRefreshClicked(lv_event_t* /*event*/) {
     StartFetch();
 }
 
+void OnPendingFilterClicked(lv_event_t* /*event*/) {
+    s_filter = Filter::Pending;
+    UpdateFilterButtons();
+    UpdateProgress();
+    BuildRows();
+}
+
+void OnDoneFilterClicked(lv_event_t* /*event*/) {
+    s_filter = Filter::Done;
+    UpdateFilterButtons();
+    UpdateProgress();
+    BuildRows();
+}
+
 void ReturnHome() {
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_active.store(false, std::memory_order_release);
@@ -367,6 +415,28 @@ void OnScreenDeleted(lv_event_t* event) {
     s_tasks.clear();
     s_period = CheckinPeriod{};
     s_ui = Ui{};
+}
+
+lv_obj_t* MakeFilterButton(lv_obj_t* parent, int32_t x, int32_t y,
+                           int32_t w, int32_t h, const char* text,
+                           lv_event_cb_t cb) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_radius(btn, 16, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0x1E2A45), LV_PART_MAIN);
+    screen_swipe_back_ignore(btn, true);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* label = lv_label_create(btn);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_font(label, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(label, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(label);
+    return btn;
 }
 
 lv_obj_t* MakeHeaderButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
@@ -457,16 +527,24 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_scrollbar_mode(s_ui.list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
+    // 底部右侧：待完成 / 已完成 筛选，默认待完成。
+    s_ui.pending_btn = MakeFilterButton(screen, 392, 640, 140, 56,
+                                        I18n::T("待完成"),
+                                        OnPendingFilterClicked);
+    s_ui.done_btn = MakeFilterButton(screen, 546, 640, 140, 56,
+                                     I18n::T("已完成"), OnDoneFilterClicked);
+    UpdateFilterButtons();
+
     s_ui.status = lv_label_create(screen);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_width(s_ui.status, 660);
+    lv_obj_set_width(s_ui.status, 330);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.status, lv_color_hex(kColorSubtle),
                                 LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_CENTER,
+    lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_LEFT,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.status, LV_ALIGN_TOP_MID, 0, 640);
+    lv_obj_set_pos(s_ui.status, 30, 652);
     screen_make_input_passive(s_ui.status);
 
     lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
@@ -481,6 +559,8 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_active.store(true, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_busy.store(false, std::memory_order_release);
+        s_filter = Filter::Pending;
+        UpdateFilterButtons();
         SetPeriodText(s_period);
         BuildRows();
         StartFetch();
