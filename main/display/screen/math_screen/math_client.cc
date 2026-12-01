@@ -272,36 +272,39 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         return static_cast<int>(tasks.size());
     };
 
-    // 一次请求就要拿到「今天 + 历史」：带上 include_past=1，避免空列表时
-    // 再补一次请求（那是页面加载慢的主因）。后台不支持时再退回老口径。
-    std::string path = "/api/device/v1/math/tasks?include_past=1";
+    // 依次尝试几种后端口径，取第一个非空结果：
+    //   1) include_past=1（新接口，今天+历史一次拿全）
+    //   2) include_past=1 不带日期
+    //   3) ?all=1（备用参数名）
+    //   4) 不带任何参数
+    std::string date_query;
     if (!date.empty()) {
-        path += "&date=" + UrlEncode(date);
+        date_query = "&date=" + UrlEncode(date);
     }
-    int count = fetchOnce(path, error);
-    if (count < 0) {
-        // 老后台不认 include_past 时可能直接报错，退回只按日期查。
-        ESP_LOGW(TAG, "include_past failed, fallback to date only");
-        path = "/api/device/v1/math/tasks";
-        if (!date.empty()) {
-            path += "?date=" + UrlEncode(date);
+    const std::string candidates[] = {
+        "/api/device/v1/math/tasks?include_past=1" + date_query,
+        "/api/device/v1/math/tasks?include_past=1",
+        "/api/device/v1/math/tasks?all=1",
+        "/api/device/v1/math/tasks",
+    };
+    int count = 0;
+    for (const auto& candidate : candidates) {
+        std::string attempt_error;
+        const int got = fetchOnce(candidate, attempt_error);
+        if (got > 0) {
+            count = got;
+            break;
         }
-        count = fetchOnce(path, error);
-        if (count < 0) {
-            return false;
+        if (got < 0) {
+            ESP_LOGW(TAG, "GET %s failed: %s", candidate.c_str(),
+                     attempt_error.c_str());
+            if (error.empty()) {
+                error = attempt_error;
+            }
+            continue;
         }
-    }
-    if (count == 0 && !date.empty()) {
-        ESP_LOGW(TAG, "no tasks for %s, retry without date filter",
-                 date.c_str());
-        std::string retry_error;
-        const int retry_count =
-            fetchOnce("/api/device/v1/math/tasks?include_past=1", retry_error);
-        if (retry_count >= 0) {
-            count = retry_count;
-        } else {
-            ESP_LOGW(TAG, "retry without date failed: %s",
-                     retry_error.c_str());
+        if (!attempt_error.empty()) {
+            error = attempt_error;
         }
     }
     ESP_LOGI(TAG, "fetched %d math tasks", count);

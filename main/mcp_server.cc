@@ -134,12 +134,14 @@ void McpServer::AddCommonTools() {
             });
 
         AddTool("self.plan.add_tasks",
-            "Save the user's plan items into 计划丢 (daily todo list). "
-            "Use this tool when the user tells you their plan or asks you to "
-            "remember tasks for today.\n"
+            "Save plan items into the device's 计划丢 (daily todo list). "
+            "ALWAYS call this tool when the user mentions their plan, todo, "
+            "schedule, or tasks for today/tomorrow, even in casual chat "
+            "(Chinese triggers: 计划、待办、任务、今天要做、帮我记一下、安排). "
+            "Do not just reply; call the tool so the items are really saved.\n"
             "Args:\n"
             "  `tasks`: Plan item texts, one per line (\n separated). "
-            "Split a long sentence into separate short items yourself.\n"
+            "Split a long sentence into short items yourself (≤ 30 chars each).\n"
             "Return:\n"
             "  true when saved; the device opens 计划丢 automatically.",
             PropertyList({

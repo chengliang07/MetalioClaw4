@@ -153,6 +153,14 @@ def draw_raised_wing(c: PixelCanvas, cx: float, cy: float,
     c.ellipse(cx + side * 3.4, cy, 1.8, 1.8, "cream")
 
 
+def draw_raised_wing_up(c: PixelCanvas, cx: float, cy: float,
+                        side: int = 1) -> None:
+    """举到头顶两侧的手臂：竖直的椭圆，像伸懒腰把手举起来。"""
+    c.ellipse(cx, cy, 3.6, 6.8, "outline")
+    c.ellipse(cx, cy, 2.6, 5.8, "brown_dark")
+    c.ellipse(cx + side * 1.4, cy - 5.0, 1.8, 1.8, "cream")
+
+
 def draw_feet(c: PixelCanvas, lift_left: int = 0, lift_right: int = 0) -> None:
     for x0, lift in ((31, lift_left), (38, lift_right)):
         y0 = 66 - lift
@@ -176,16 +184,16 @@ def draw_head(c: PixelCanvas) -> None:
 def draw_eye(c: PixelCanvas, cx: float, cy: float, mood: str,
              scale: float = 1.0) -> None:
     s = scale
-    if mood in ("blink", "blink_half", "sleep"):
+    if mood in ("blink", "blink_half", "sleep", "yawn", "yawn_big"):
         c.ellipse(cx, cy, 7.2 * s, 6.8 * s, "outline")
         c.ellipse(cx, cy, 6.2 * s, 5.8 * s, "cream")
         ix, iy = int(cx), int(cy)
         n = max(2, int(round(5 * s)))
-        if mood == "sleep":
+        if mood in ("sleep", "yawn_big"):
             c.hline(ix - n + 1, ix + n - 1, iy + 2, "eye_black")
             c.set(ix - n, iy + 1, "eye_black")
             c.set(ix + n, iy + 1, "eye_black")
-        elif mood == "blink_half":
+        elif mood in ("blink_half", "yawn"):
             c.hline(ix - n, ix + n, iy + 2, "eye_black")
             c.hline(ix - n + 1, ix + n - 1, iy + 3, "eye_black")
             c.hline(ix - n - 1, ix + n + 1, iy - 1, "cream_dark")
@@ -264,6 +272,14 @@ def draw_beak(c: PixelCanvas, openness: int = 0) -> None:
 
     张开的喙拆成「上喙 / 口腔 / 下喙」三段，纯色块，不用渐变。
     """
+    if openness >= 3:
+        # 大哈欠：上喙顶端 + 张开的椭圆形嘴（深色口腔 + 内壁）
+        c.rect(33, 41, 39, 42, "orange")
+        c.ellipse(36.0, 47.0, 5.6, 6.6, "outline")
+        c.ellipse(36.0, 47.4, 4.2, 5.0, "blush")
+        c.ellipse(36.0, 48.6, 2.8, 3.2, "eye_black")
+        c.rect(34, 53, 38, 54, "orange_dark")
+        return
     if openness >= 2:
         c.rect(34, 42, 38, 43, "orange")
         c.rect(33, 44, 39, 47, "outline")
@@ -320,6 +336,9 @@ def draw_egg(c: PixelCanvas) -> None:
 
 # 口型档位：0=闭上，1=微张，2=张大。说话时在两帧之间轮换。
 BEAK_OPENNESS = {
+    "yawn": 1,
+    "yawn_big": 3,
+    "stretch_up": 1,
     "happy": 1,
     "speaking": 2,
     "speaking_soft": 1,
@@ -334,8 +353,8 @@ def build_state(mood: str) -> PixelCanvas:
 
     tall_ears = mood == "listening"
     # 动作帧：挥手举一只手、伸懒腰举两只手、跺脚左右脚交替抬起。
-    hand_left = mood == "stretch"
-    hand_right = mood in ("stretch", "wave")
+    hand_left = mood in ("stretch", "stretch_up")
+    hand_right = mood in ("stretch", "stretch_up", "wave")
     draw_ear_tufts(c, tall=tall_ears)
     draw_body(c)
     draw_feet(c,
@@ -343,10 +362,14 @@ def build_state(mood: str) -> PixelCanvas:
               lift_right=3 if mood == "stomp_l" else 0)
     draw_wings(c, skip_left=hand_left, skip_right=hand_right)
     draw_head(c)
-    if hand_left:
+    if hand_left and mood != "stretch_up":
         draw_raised_wing(c, 15.0, 58.0, side=-1)
-    if hand_right:
+    if hand_right and mood != "stretch_up":
         draw_raised_wing(c, 57.0, 58.0, side=1)
+    if mood == "stretch_up":
+        # 举到头顶两侧，画在头之后才不会被脸挡住。
+        draw_raised_wing_up(c, 5.0, 22.0, side=-1)
+        draw_raised_wing_up(c, 67.0, 22.0, side=1)
     draw_eyes(c, mood)
     draw_beak(c, openness=BEAK_OPENNESS.get(mood, 0))
     if mood in ("happy", "heart"):
@@ -380,6 +403,8 @@ STATES = [
     ("stomp_r", "ic_pet_stomp_r"),
     ("heart", "ic_pet_heart"),
     ("wink", "ic_pet_wink"),
+    ("yawn", "ic_pet_yawn"),
+    ("yawn_big", "ic_pet_yawn_big"),
 ]
 
 
