@@ -270,6 +270,42 @@ bool PlanClient::Ingest(const std::string& period, const std::string& date,
     return true;
 }
 
+bool PlanClient::AddTasks(const std::vector<std::string>& texts,
+                          std::string& error) {
+    error.clear();
+    if (texts.empty()) {
+        error = "没有可添加的计划";
+        return false;
+    }
+    std::string token;
+    if (!LoadDeviceToken(token, error)) {
+        return false;
+    }
+    cJSON* payload = cJSON_CreateObject();
+    cJSON_AddStringToObject(payload, "date", Today().c_str());
+    cJSON_AddStringToObject(payload, "period", "day");
+    cJSON* list = cJSON_AddArrayToObject(payload, "texts");
+    for (const auto& text : texts) {
+        cJSON_AddItemToArray(list, cJSON_CreateString(text.c_str()));
+    }
+    char* raw = cJSON_PrintUnformatted(payload);
+    std::string content = raw != nullptr ? raw : "{}";
+    cJSON_free(raw);
+    cJSON_Delete(payload);
+
+    std::string body;
+    int status = 0;
+    if (!HttpRequest("POST", "/api/device/v1/plan/tasks", token,
+                     "application/json", std::move(content), body, status,
+                     error, kUploadTimeoutMs)) {
+        ESP_LOGW(TAG, "add tasks failed: %s", error.c_str());
+        return false;
+    }
+    ESP_LOGI(TAG, "POST /plan/tasks (%u items) -> %d: %.200s",
+             static_cast<unsigned>(texts.size()), status, body.c_str());
+    return true;
+}
+
 bool PlanClient::SetDone(const std::string& id, bool done,
                          std::string& error) {
     error.clear();

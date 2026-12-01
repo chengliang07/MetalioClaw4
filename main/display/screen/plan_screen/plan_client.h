@@ -24,6 +24,9 @@ public:
     static bool Ingest(const std::string& period, const std::string& date,
                        std::string wav, std::vector<PlanTask>& out,
                        std::string& error);
+    // 直接按文本新增待办（MCP/语音对话里由大模型拆好后再调，省掉录音上传）。
+    static bool AddTasks(const std::vector<std::string>& texts,
+                         std::string& error);
     static bool SetDone(const std::string& id, bool done, std::string& error);
     static bool Remove(const std::string& id, std::string& error);
     // 对着某条待办说怎么改，云端返回更新后的这条。

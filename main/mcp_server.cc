@@ -18,6 +18,7 @@
 #include "lvgl_theme.h"
 #include "lvgl_display.h"
 #include "home_screen/home_screen.h"
+#include "plan_screen/plan_client.h"
 
 #define TAG "MCP"
 
@@ -105,6 +106,75 @@ void McpServer::AddCommonTools() {
             PropertyList(),
             [](const PropertyList& properties) -> ReturnValue {
                 HomeScreen::RequestOpenPodcastFromCurrentScreen();
+                return true;
+            });
+
+        // 计划丢：语音里让一丢记计划，直接写库并跳到计划页。
+        AddTool("self.app.open_plan",
+            "Open the Yidu Plan (计划丢) app on the device screen. "
+            "Use this tool when the user wants to see or manage their daily plan.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                HomeScreen::RequestOpenModuleById("plan");
+                return true;
+            });
+
+        AddTool("self.plan.add_tasks",
+            "Save the user's plan items into 计划丢 (daily todo list). "
+            "Use this tool when the user tells you their plan or asks you to "
+            "remember tasks for today.\n"
+            "Args:\n"
+            "  `tasks`: Plan item texts, one per line (\n separated). "
+            "Split a long sentence into separate short items yourself.\n"
+            "Return:\n"
+            "  true when saved; the device opens 计划丢 automatically.",
+            PropertyList({
+                Property("tasks", kPropertyTypeString)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                std::string raw = properties["tasks"].value<std::string>();
+                // 中文顿号/分号也当作分隔符，统一换成换行再切。
+                const char* separators[] = {"、", "；", ";"};
+                for (const char* sep : separators) {
+                    const std::string from(sep);
+                    size_t pos = 0;
+                    while ((pos = raw.find(from, pos)) != std::string::npos) {
+                        raw.replace(pos, from.size(), "\n");
+                        pos += 1;
+                    }
+                }
+                std::vector<std::string> texts;
+                size_t start = 0;
+                while (start <= raw.size()) {
+                    const size_t end = raw.find('\n', start);
+                    std::string item = raw.substr(
+                        start, end == std::string::npos ? std::string::npos
+                                                        : end - start);
+                    // 去掉首尾空白和回车
+                    item.erase(std::remove(item.begin(), item.end(), '\r'),
+                               item.end());
+                    while (!item.empty() &&
+                           (item.front() == ' ' || item.front() == '\t')) {
+                        item.erase(item.begin());
+                    }
+                    while (!item.empty() &&
+                           (item.back() == ' ' || item.back() == '\t')) {
+                        item.pop_back();
+                    }
+                    if (!item.empty()) {
+                        texts.push_back(item);
+                    }
+                    if (end == std::string::npos) {
+                        break;
+                    }
+                    start = end + 1;
+                }
+                std::string error;
+                if (!PlanClient::AddTasks(texts, error)) {
+                    throw std::runtime_error(error);
+                }
+                // 保存成功直接进计划丢，学生马上能看到。
+                HomeScreen::RequestOpenModuleById("plan");
                 return true;
             });
 
