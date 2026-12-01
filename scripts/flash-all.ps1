@@ -88,10 +88,53 @@ foreach ($m in $branches) {
 }
 Write-Host ("[flash-all] merged main = {0} (all four branches included)" -f (git rev-parse --short HEAD)) -ForegroundColor Green
 
-# 4) Build.
+# 4) Build, then RE-SCAN branches and rebuild if a module window committed during
+#    the build. A build takes 6-15 minutes; without this loop a commit pushed while
+#    building silently misses the firmware (2026-12-01: cc06d35 landed after the
+#    scan and was not in the flashed image).
+function Get-LateBranches {
+    $late = @()
+    foreach ($m in $branches) {
+        $wt = Join-Path (Split-Path -Parent $root) "wt-$m"
+        if (-not (Test-Path $wt)) { continue }
+        Push-Location $wt
+        $ahead = (git rev-list --count 'main..HEAD' 2>$null)
+        $head = (git rev-parse --short HEAD)
+        Pop-Location
+        if ($ahead -gt 0) {
+            Write-Host ("  {0,-9} {1}  arrived during build (unmerged={2})" -f $m, $head, $ahead) -ForegroundColor Yellow
+            $late += $m
+        }
+    }
+    return $late
+}
+
 if (-not $SkipBuild) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\build.ps1')
-    if ($LASTEXITCODE -ne 0) { Fail 'build failed' }
+    $rebuilds = 0
+    while ($true) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\build.ps1')
+        if ($LASTEXITCODE -ne 0) { Fail 'build failed' }
+
+        Write-Host '[flash-all] post-build branch re-scan...'
+        $late = Get-LateBranches
+        if ($late.Count -eq 0) { break }
+        if ($rebuilds -ge 2) {
+            Fail ("branches kept committing during build ({0}); ask them to pause, then rerun" -f ($late -join ','))
+        }
+        foreach ($m in $late) {
+            if (Test-Path '.git\index.lock') { Remove-Item '.git\index.lock' -Force }
+            git merge --no-ff "feat/$m" -m "merge: feat/$m (arrived during build)" | Out-Host
+            $conflict = git status --porcelain | Where-Object { $_ -match '^(UU|AA|DD|AU|UA)' }
+            if ($conflict) {
+                Write-Host '[flash-all] merge conflict after rebuild:' -ForegroundColor Red
+                $conflict | ForEach-Object { Write-Host "    $_" }
+                exit 1
+            }
+            $merged += $m
+        }
+        $rebuilds++
+        Write-Host ("[flash-all] merged late commits, rebuilding #{0} (main = {1})" -f $rebuilds, (git rev-parse --short HEAD)) -ForegroundColor Yellow
+    }
 }
 
 # 5) Incremental flash: app only by default; assets/models only when changed.
