@@ -587,8 +587,12 @@ bool post_ui(uint32_t session, State state, const char* status,
             }
             // 服务端在转写结束时给完整文本：直接覆盖这一轮 AI 气泡的内容，
             // 逐字增量实测会漏结尾（屏幕上 AI 字幕不完整）。
-            if (item->final_text && item->role == BubbleRole::Assistant &&
-                s_text != nullptr) {
+            if (item->final_text && item->role == BubbleRole::Assistant) {
+                if (s_text == nullptr) {
+                    // 气泡已经封口/本轮没有气泡时不要再建一条，
+                    // 否则最后那条完整文本会整段重复一次（第一句重复就是这个）。
+                    return;
+                }
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_answer = item->append;
                 lv_label_set_text(s_text, s_answer.c_str());
@@ -2101,7 +2105,8 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_border_width(s_status_pill, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(s_status_pill, lv_color_hex(kColorAccent), LV_PART_MAIN);
     lv_obj_set_style_border_opa(s_status_pill, 70, LV_PART_MAIN);
-    lv_obj_align_to(s_status_pill, s_title, LV_ALIGN_OUT_RIGHT_MID, 14, 0);
+    // 状态胶囊上移一点，与“一丢口语”标题的视觉中线对齐（原来偏下显得错位）。
+    lv_obj_align_to(s_status_pill, s_title, LV_ALIGN_OUT_RIGHT_MID, 14, -8);
 
     s_status_dot = lv_obj_create(s_status_pill);
     screen_strip_obj_chrome(s_status_dot);
