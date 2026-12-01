@@ -58,6 +58,8 @@ constexpr int32_t kAvatarGap = 8;
 constexpr int32_t kMaxMessages = 12;
 constexpr const char* kRelayUrl =
     "wss://oemsbxavqkmtuyasxsba.supabase.co/functions/v1/oral-coach-relay-probe";
+// 进页面立刻显示的本地开场白（不走网络，0 延迟）。
+constexpr char kLocalGreeting[] = "Hi! Ready to practice? 你好，我们开始练习吧。";
 constexpr int kInputSampleRate = 16000;
 constexpr int kInputFrameMs = 100;
 constexpr int kInputSamples = kInputSampleRate * kInputFrameMs / 1000;
@@ -2191,6 +2193,16 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     s_placeholder_timer = lv_timer_create(placeholder_timer_cb, 500, nullptr);
     set_status_visual(State::Connecting, "连接中…");
 
+    // 本地开场白：进页面立刻显示，不走网络（网络打招呼首字要 10 秒以上）。
+    // 先建一条 AI 气泡，再发一次 reset 把它“封口”，保证第一句真实回答
+    // 会另起一条，而不是拼在问候语后面。
+    {
+        const uint32_t session_id = s_session.load(std::memory_order_acquire);
+        post_ui(session_id, State::Listening, "", BubbleRole::Assistant,
+                kLocalGreeting, false, true, false, false, false, false);
+        post_ui(session_id, State::Listening, "", BubbleRole::Assistant,
+                "", false, true, false, false, false, false);
+    }
     lv_obj_add_event_cb(screen, on_screen_unloaded, LV_EVENT_SCREEN_UNLOADED, nullptr);
     start_session();
     return screen;
