@@ -155,6 +155,8 @@ int32_t s_mouth_cy = 150;
 int32_t s_brow_cy = 90;
 bool s_has_brows = false;
 std::atomic<bool> s_screen_active{false};
+// 唤醒词自愈节流（录音/切页后偶发没恢复）
+uint32_t s_last_wakeword_check_ms = 0;
 std::atomic<bool> s_busy{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<uint32_t> s_request_generation{0};
@@ -755,6 +757,7 @@ void RefreshVoiceUi() {
 }
 
 void OnVoiceTick(lv_timer_t* /*timer*/) {
+    auto& app = Application::GetInstance();
     if (!s_screen_active.load(std::memory_order_relaxed)) {
         return;
     }
@@ -767,6 +770,14 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
         s_last_active_ms = lv_tick_get();
+    }
+    // 唤醒词自愈：录音、切换页面后偶发没恢复，空闲时补一次 start。
+    if (s_voice_enabled && app.GetDeviceState() == kDeviceStateIdle &&
+        !app.GetAudioService().IsWakeWordRunning() &&
+        lv_tick_elaps(s_last_wakeword_check_ms) > 3000) {
+        s_last_wakeword_check_ms = lv_tick_get();
+        ESP_LOGW(TAG, "wake word lost, re-assert voice ui");
+        app.SetVoiceUiDesired(true);
     }
     RefreshVoiceUi();
 }
