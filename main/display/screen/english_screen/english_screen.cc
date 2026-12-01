@@ -34,8 +34,10 @@ namespace {
 
 constexpr const char* TAG = "EnglishScreen";
 constexpr uint32_t kChoiceFeedbackMs = 650;
-// 自动发音：页面一出现就起播（现场反馈 600ms 延时后听不到声音，先去掉延时排查）。
-constexpr uint32_t kAutoPronounceDelayMs = 0;
+// 自动发音：进页先立刻试一次；失败（语音链路还没让出、播放器忙）按次数重试，
+// 都失败才在状态栏提示，避免一进页就被上一次的残留状态噎住。
+constexpr int kAutoPronounceMaxAttempts = 5;
+constexpr uint32_t kAutoPronounceRetryMs = 800;
 constexpr int64_t kTasksCacheFreshSeconds = 30 * 60;
 constexpr int32_t kPanelSize = 720;
 constexpr int32_t kContentX = 24;
@@ -200,8 +202,9 @@ bool s_choice_locked = false;
 int s_choice_correct = -1;
 lv_obj_t* s_choice_buttons[4] = {};
 lv_timer_t* s_choice_feedback_timer = nullptr;
-// 进入一条短句时自动读音的延时定时器（只跑一次）。
+// 进入一条短句时自动读音的重试定时器（只跑一次）。
 lv_timer_t* s_auto_pronounce_timer = nullptr;
+int s_auto_pronounce_attempt = 0;
 std::atomic<bool> s_screen_active{false};
 std::atomic<bool> s_busy{false};
 std::atomic<int> s_busy_kind{0};
@@ -398,8 +401,9 @@ void BuildReview();
 void BuildChoice();
 void BuildComplete();
 void AdvanceAfterChoiceFeedback();
-void AutoPronounceTick(lv_timer_t* timer);
-void ScheduleAutoPronounce();
+void AutoPronounceRetryTick(lv_timer_t* timer);
+void StartAutoPronounceAttempt();
+void StartAutoPronounce();
 
 void AdvanceAfterChoiceFeedback() {
     CancelChoiceFeedback();
@@ -562,7 +566,7 @@ void BuildReview() {
         entry.correct_index >= 0 &&
         entry.correct_index < static_cast<int>(entry.options.size())) {
         BuildChoice();
-        ScheduleAutoPronounce();
+        StartAutoPronounce();
         return;
     }
 
@@ -623,7 +627,7 @@ void BuildReview() {
                  I18n::T("已经掌握"), kColorSuccess,
                  OnRememberedClicked);
     UpdateCard();
-    ScheduleAutoPronounce();
+    StartAutoPronounce();
 }
 
 void BuildChoice() {
@@ -1073,43 +1077,68 @@ std::string PronunciationUrlForEntry(const EnglishEntry& entry) {
     return BuildFallbackAudioUrl(source);
 }
 
-bool StartPronunciationForEntry(const EnglishEntry& entry) {
+// 起播一条短句的读音；失败把原因写进 error。
+bool StartPronunciationEntry(const EnglishEntry& entry, std::string& error) {
     const std::string url = PronunciationUrlForEntry(entry);
     if (url.empty()) {
+        error = I18n::T("暂无发音音频");
         return false;
     }
     s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
     s_pronounce_retried.store(false, std::memory_order_release);
     s_pronounce_url = url;
     PodcastPlayer::SetEventCallback(OnPronouncePlayerEvent, nullptr);
-    StartPronunciation(url);
-    return true;
+    if (PodcastPlayer::Start(url, error)) {
+        return true;
+    }
+    if (error.empty()) {
+        error = I18n::T("发音启动失败");
+    }
+    return false;
 }
 
-// 页面已经画好就起播（延时目前为 0）。
-void AutoPronounceTick(lv_timer_t* timer) {
+void AutoPronounceRetryTick(lv_timer_t* timer) {
     s_auto_pronounce_timer = nullptr;
     lv_timer_delete(timer);
+    StartAutoPronounceAttempt();
+}
+
+// 立刻尝试一次；失败隔 kAutoPronounceRetryMs 再试，最多 kAutoPronounceMaxAttempts 次。
+void StartAutoPronounceAttempt() {
     if (!s_screen_active.load(std::memory_order_acquire) || !s_in_review ||
         s_current_index >= s_review.entries.size()) {
-        ESP_LOGW(TAG, "auto pronounce skipped: inactive=%d in_review=%d",
-                 s_screen_active.load(std::memory_order_acquire),
-                 static_cast<int>(s_in_review));
+        ESP_LOGW(TAG, "auto pronounce skipped: active=%d in_review=%d idx=%u",
+                 static_cast<int>(s_screen_active.load(std::memory_order_acquire)),
+                 static_cast<int>(s_in_review),
+                 static_cast<unsigned>(s_current_index));
         return;
     }
     const EnglishEntry& entry = s_review.entries[s_current_index];
-    ESP_LOGI(TAG, "auto pronounce: %s",
-             (!entry.phrase.empty() ? entry.phrase : entry.term).c_str());
-    if (!StartPronunciationForEntry(entry)) {
-        // 没音频就安静停着：自动发音失败不打扰用户，按钮仍可手动重试。
-        ESP_LOGW(TAG, "auto pronounce skipped: no audio url");
+    std::string error;
+    if (StartPronunciationEntry(entry, error)) {
+        ESP_LOGI(TAG, "auto pronounce: %s",
+                 (!entry.phrase.empty() ? entry.phrase : entry.term).c_str());
+        s_auto_pronounce_attempt = 0;
+        return;
     }
-}
-
-void ScheduleAutoPronounce() {
+    ++s_auto_pronounce_attempt;
+    ESP_LOGW(TAG, "auto pronounce failed (%d/%d): %s", s_auto_pronounce_attempt,
+             kAutoPronounceMaxAttempts, error.c_str());
+    if (s_auto_pronounce_attempt >= kAutoPronounceMaxAttempts) {
+        s_auto_pronounce_attempt = 0;
+        // 用异步状态栏：调用方（进页的 BuildReview）随后还会写自己的状态文本。
+        PostSetStatus(error.c_str());
+        return;
+    }
     CancelAutoPronounce();
     s_auto_pronounce_timer = lv_timer_create(
-        AutoPronounceTick, kAutoPronounceDelayMs, nullptr);
+        AutoPronounceRetryTick, kAutoPronounceRetryMs, nullptr);
+}
+
+void StartAutoPronounce() {
+    CancelAutoPronounce();
+    s_auto_pronounce_attempt = 0;
+    StartAutoPronounceAttempt();
 }
 
 void OnPronouncePlayerEvent(PodcastPlayerEvent event, const char* /*detail*/,
@@ -1146,8 +1175,10 @@ void OnPronounceClicked(lv_event_t* /*event*/) {
     if (s_current_index >= s_review.entries.size()) {
         return;
     }
-    if (!StartPronunciationForEntry(s_review.entries[s_current_index])) {
-        SetStatus(I18n::T("暂无发音音频"));
+    CancelAutoPronounce();
+    std::string error;
+    if (!StartPronunciationEntry(s_review.entries[s_current_index], error)) {
+        SetStatus(error.c_str());
     }
 }
 
