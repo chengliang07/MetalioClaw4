@@ -473,7 +473,8 @@ bool response_says_goodbye() {
 bool post_ui(uint32_t session, State state, const char* status,
              BubbleRole role, const char* text, bool append_user = false,
              bool reset_assistant = false, bool close_assistant = false,
-             bool reset_user = false, bool replace_user = false);
+             bool reset_user = false, bool replace_user = false,
+             bool final_text = false);
 void exit_to_return_screen();
 
 void flush_stream_text(uint32_t session, bool close_assistant = false) {
@@ -533,7 +534,7 @@ void stop_barge_in_detection() {
 bool post_ui(uint32_t session, State state, const char* status,
              BubbleRole role, const char* text, bool append_user,
              bool reset_assistant, bool close_assistant, bool reset_user,
-             bool replace_user) {
+             bool replace_user, bool final_text) {
     struct UiPayload {
         uint32_t session;
         State state;
@@ -548,6 +549,7 @@ bool post_ui(uint32_t session, State state, const char* status,
         bool reset_user;
         bool replace_user;
         uint32_t turn;
+        bool final_text;
     };
     if (!session_alive(session)) state = State::Error;
     auto* payload = new UiPayload{};
@@ -564,6 +566,7 @@ bool post_ui(uint32_t session, State state, const char* status,
     payload->reset_user = reset_user;
     payload->replace_user = replace_user;
     payload->turn = s_turn_seq.load(std::memory_order_acquire);
+    payload->final_text = final_text;
     if (lv_async_call([](void* data) {
             std::unique_ptr<UiPayload> item(static_cast<UiPayload*>(data));
             if (!session_alive(item->session)) return;
@@ -578,6 +581,19 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_assistant_row = nullptr;
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_answer.clear();
+            }
+            // 服务端在转写结束时给完整文本：直接覆盖这一轮 AI 气泡的内容，
+            // 逐字增量实测会漏结尾（屏幕上 AI 字幕不完整）。
+            if (item->final_text && item->role == BubbleRole::Assistant &&
+                s_text != nullptr) {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                s_answer = item->append;
+                lv_label_set_text(s_text, s_answer.c_str());
+                resize_bubble(s_text_bubble, s_text, s_answer.c_str(), false);
+                scroll_chat_to_bottom();
+                ESP_LOGI(TAG, "assistant text final %u bytes",
+                         (unsigned)s_answer.size());
+                return;
             }
             // 用户气泡按 turn id 管理：同一轮只更新，不同轮才新建。
             // 不再依赖“清指针 / 布尔标记”，VAD 抖动和异步乱序都不会多出气泡。
@@ -1360,6 +1376,18 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                 now_ms() - s_stream_text_ms >= 160) {
                 flush_stream_text(session, false);
             }
+        }
+    } else if (std::strcmp(type, "relay.text.final") == 0) {
+        const cJSON* text_item = cJSON_GetObjectItem(root, "text");
+        if (cJSON_IsString(text_item) && text_item->valuestring != nullptr &&
+            text_item->valuestring[0] != '\0') {
+            {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                s_stream_text.clear();
+                s_stream_text_ms = 0;
+            }
+            post_ui(session, State::Answering, "", BubbleRole::Assistant,
+                    text_item->valuestring, false, false, false, false, false, true);
         }
     } else if (std::strcmp(type, "relay.response.done") == 0) {
         if (session_alive(session)) {
