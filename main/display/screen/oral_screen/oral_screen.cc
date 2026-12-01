@@ -636,7 +636,10 @@ bool post_ui(uint32_t session, State state, const char* status,
                     s_user_text_label != nullptr &&
                     s_last_user_update_ms != 0 &&
                     now_ui - s_last_user_update_ms < 4000;
-                if (s_user_text_label != nullptr &&
+                // 占位 "…" 永远开新气泡：它是“用户又开口了”的显式信号，
+                // 不能被并回上一条（打断后改写上一条字幕就是这个原因）。
+                const bool is_placeholder = item->append == "…";
+                if (!is_placeholder && s_user_text_label != nullptr &&
                     (item->turn == s_ui_turn || recent)) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     if (item->append_user) {
@@ -2231,6 +2234,11 @@ void OralScreen::Interrupt() {
     // 太大会把用户打断后说的头几个字一起吞掉。
     s_uplink_mute_until_ms.store(now_ms() + 300, std::memory_order_relaxed);
     clear_tx_queue();
+    // 打断 = 新的一句：必须换 turn id，否则新转写会回填到上一条气泡里
+    // （表现就是“点了打断，上一条字幕被改写”）。
+    s_turn_started.store(false, std::memory_order_release);
+    s_last_speech_ms.store(0, std::memory_order_release);
+    s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
     // 立刻占一个用户气泡：屏幕马上有反馈，不用等模型 VAD + 转写。
     s_user_pending.store(true, std::memory_order_release);
     s_user_pending_ms.store(now_ms(), std::memory_order_release);
