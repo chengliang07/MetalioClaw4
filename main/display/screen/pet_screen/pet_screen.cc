@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include "home_screen/home_screen.h"
 #include "i18n.h"
+#include "math_screen/math_client.h"
 #include "pet_client.h"
 #include "pet_types.h"
 
@@ -1762,6 +1763,26 @@ void PostRequestResult(RequestResult* result) {
     }
 }
 
+// 进宠物页时顺手把数学丢的列表预热到本地缓存，点进去就能直接看到。
+uint32_t s_last_math_prefetch_ms = 0;
+
+void PrefetchMathTasks() {
+    if (lv_tick_elaps(s_last_math_prefetch_ms) < 120000) {
+        return;
+    }
+    s_last_math_prefetch_ms = lv_tick_get();
+    if (xTaskCreate(
+            [](void* /*arg*/) {
+                std::vector<MathTask> tasks;
+                std::string error;
+                MathClient::Fetch(MathClient::Today(), tasks, error);
+                vTaskDelete(nullptr);
+            },
+            "math_prefetch", 8192, nullptr, 2, nullptr) != pdPASS) {
+        ESP_LOGW(TAG, "math prefetch task failed");
+    }
+}
+
 void StartWorker(RequestKind kind) {
     auto* context = new RequestResult{};
     context->kind = kind;
@@ -1939,6 +1960,8 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         if (s_menu_wanted && s_ui.menu == nullptr) {
             BuildMenu();
         }
+        // 预热数学丢列表，点进去不用等网络。
+        PrefetchMathTasks();
         // 放在 SetState 之后：语音提示会覆盖掉“加载中”等旧状态文案。
         StartVoiceUi();
     } else {

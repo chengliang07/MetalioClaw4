@@ -351,50 +351,36 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         return static_cast<int>(tasks.size());
     };
 
-    // 依次尝试几种后端口径，取第一个非空结果：
-    //   1) include_past=1（新接口，今天+历史一次拿全）
-    //   2) include_past=1 不带日期
-    //   3) ?all=1（备用参数名）
-    //   4) 不带任何参数
+    std::vector<MathTask> cached;
+    LoadCache(cached);
+    // 只发一次主请求：include_past=1 一次拿全；失败才退回按日期查。
+    // 之前 4 种口径依次试，进页面要等好几秒，这里砍掉。
     std::string date_query;
     if (!date.empty()) {
         date_query = "&date=" + UrlEncode(date);
     }
-    const std::string candidates[] = {
-        "/api/device/v1/math/tasks?include_past=1" + date_query,
-        "/api/device/v1/math/tasks?include_past=1",
-        "/api/device/v1/math/tasks?all=1",
-        "/api/device/v1/math/tasks",
-    };
-    std::vector<MathTask> cached;
-    LoadCache(cached);
-    // 有缓存就只试第一种口径：历史已经在本地，多看几个口径只会更慢。
-    const size_t tries = cached.empty() ? (sizeof(candidates) / sizeof(candidates[0])) : 1;
     int count = 0;
-    for (size_t i = 0; i < tries; ++i) {
-        const auto& candidate = candidates[i];
-        std::string attempt_error;
-        const int got = fetchOnce(candidate, attempt_error);
+    std::string first_error;
+    count = fetchOnce("/api/device/v1/math/tasks?include_past=1" + date_query,
+                      first_error);
+    if (count <= 0) {
+        std::string second_error;
+        const int got = fetchOnce(
+            "/api/device/v1/math/tasks" +
+                (date.empty() ? std::string("?date=") + UrlEncode(date)
+                              : "?date=" + UrlEncode(date)),
+            second_error);
         if (got > 0) {
             count = got;
-            break;
-        }
-        if (got < 0) {
-            ESP_LOGW(TAG, "GET %s failed: %s", candidate.c_str(),
-                     attempt_error.c_str());
-            if (error.empty()) {
-                error = attempt_error;
-            }
-            continue;
-        }
-        if (!attempt_error.empty()) {
-            error = attempt_error;
+        } else if (error.empty()) {
+            error = !second_error.empty() ? second_error : first_error;
         }
     }
+
     // 当天一条都没有：往回翻最近 3 天，把历史补进缓存（后端只按 date 过滤时尤其有用）。
     if (count == 0 && cached.empty() && !date.empty()) {
         const time_t now = time(nullptr);
-        for (int days = 1; days <= 3 && count == 0; ++days) {
+        for (int days = 1; days <= 1 && count == 0; ++days) {
             const time_t back = now - static_cast<time_t>(days) * 86400;
             struct tm tm_back = {};
             if (localtime_r(&back, &tm_back) == nullptr) {
