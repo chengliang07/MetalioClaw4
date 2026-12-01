@@ -437,9 +437,11 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
             JsonInt(item, "duration_seconds", "duration");
         podcast.completed = JsonBool(item, "completed", "is_completed");
         // 列表接口若已带回临时播放地址，直接种进缓存，点击时无需再等 /play。
-        // 直连 CDN（*.supabase.co）也收：设备能连就最快，连不上会自动降级回 /play。
+        // 只接受同域地址：真机实测 muse.ai 直连首帧 5.5~8.5 秒，比同域代理
+        // （3.5~4.9 秒）更慢，所以外部 CDN 直链不采用，统一走 /play 代理。
         const char* list_play_url = JsonString(item, "play_url", "url");
-        if (list_play_url[0] != '\0' && !podcast.id.empty()) {
+        if (list_play_url[0] != '\0' && !podcast.id.empty() &&
+            UrlBelongsToApiHost(list_play_url)) {
             ++list_play_url_count;
             if (list_play_url_host.empty()) {
                 list_play_url_host = HostOfUrl(list_play_url);
