@@ -72,7 +72,10 @@ constexpr size_t kPlaybackSliceSamples = 1600;
 // 只剩 20 KB 左右，日志里刷 "Failed to allocate TX buffer for queue"，
 // Send 单帧阻塞 250~450 ms，整条 worker 甚至 stall 8 秒。128 KB（约 2.7 s）
 // 足够吸收 relay 的突发投递，又不把内部堆榨干。
-constexpr size_t kMaxAudioChunks = 16;
+// relay 现在按 4KB 分帧下发，16 块只有 64KB ≈ 1.3 秒缓冲；
+// 网络抖动超过 1 秒就欠载 → 听感上“偶尔卡一下”。放宽到 48 块，
+// 由 kMaxAudioBytes(128KB ≈ 2.7 秒) 兜住真正的上限。
+constexpr size_t kMaxAudioChunks = 48;
 constexpr size_t kMaxAudioBytes = 128 * 1024;
 // 上行发送缓冲：采集只入队，网络再慢也不阻塞读麦（原来 Send 阻塞
 // 100–600ms 会直接丢掉 I2S DMA 里的麦克风样本）。
@@ -634,8 +637,17 @@ bool post_ui(uint32_t session, State state, const char* status,
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     if (item->append_user) {
                         s_user_text += item->append;
-                    } else {
+                    } else if (item->turn == s_ui_turn) {
+                        // 同一轮：服务端给的是全量快照（ASR 会回头修订），直接替换。
                         s_user_text = item->append;
+                    } else if (s_user_text.rfind(item->append, 0) == 0) {
+                        // 新快照包含旧文本：用新的。
+                        s_user_text = item->append;
+                    } else {
+                        // 不同轮但时间极近：VAD 把一句长话拆成了两段，
+                        // 不能拿后半段覆盖前半段，拼起来才完整。
+                        s_user_text += " ";
+                        s_user_text += item->append;
                     }
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
                     resize_bubble(s_user_text_bubble, s_user_text_label,
