@@ -205,8 +205,8 @@ void BuildRows() {
         // 小方块勾选框：完成后打对勾。
         lv_obj_t* box = lv_button_create(card);
         lv_obj_remove_style_all(box);
-        lv_obj_set_pos(box, 18, 22);
-        lv_obj_set_size(box, 52, 52);
+        lv_obj_set_pos(box, 26, 28);
+        lv_obj_set_size(box, 40, 40);
         lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
         lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
         StyleCheckBox(box, task.done);
@@ -225,9 +225,9 @@ void BuildRows() {
         lv_obj_t* text = lv_label_create(card);
         lv_label_set_text(text, task.text.c_str());
         lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(text, 84, 26);
-        lv_obj_set_size(text, 500, 44);
-        lv_obj_set_style_text_font(text, &font_puhui_30_4, LV_PART_MAIN);
+        lv_obj_set_pos(text, 84, 32);
+        lv_obj_set_size(text, 500, 32);
+        lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
             text, lv_color_hex(task.done ? kColorSubtle : kColorText),
             LV_PART_MAIN);

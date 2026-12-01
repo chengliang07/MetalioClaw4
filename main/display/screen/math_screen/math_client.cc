@@ -1,5 +1,6 @@
 #include "math_client.h"
 
+#include <algorithm>
 #include <ctime>
 #include <mutex>
 #include <string>
@@ -208,6 +209,84 @@ void ApplyTaskJson(const cJSON* root, MathTask& out) {
     }
 }
 
+// 本地历史缓存：后端只回当天数据时，历史题目从 NVS 里补。
+constexpr const char* kCacheNs = "math_cache";
+constexpr const char* kCacheKey = "tasks";
+constexpr size_t kMaxCachedTasks = 60;
+
+void LoadCache(std::vector<MathTask>& out) {
+    Settings settings(kCacheNs, false);
+    const std::string raw = settings.GetString(kCacheKey, "");
+    if (raw.empty()) {
+        return;
+    }
+    cJSON* root = cJSON_Parse(raw.c_str());
+    if (root == nullptr) {
+        return;
+    }
+    if (cJSON_IsArray(root)) {
+        const int count = cJSON_GetArraySize(root);
+        for (int i = 0; i < count; ++i) {
+            ParseTask(cJSON_GetArrayItem(root, i), out);
+        }
+    }
+    cJSON_Delete(root);
+}
+
+void SaveCache(const std::vector<MathTask>& tasks) {
+    cJSON* root = cJSON_CreateArray();
+    size_t written = 0;
+    for (const auto& task : tasks) {
+        if (written >= kMaxCachedTasks) {
+            break;
+        }
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "id", task.id.c_str());
+        cJSON_AddStringToObject(item, "title", task.title.c_str());
+        cJSON_AddStringToObject(item, "problem", task.problem.c_str());
+        cJSON_AddStringToObject(item, "date", task.date.c_str());
+        cJSON_AddStringToObject(item, "status", task.status.c_str());
+        cJSON_AddStringToObject(item, "feedback", task.feedback.c_str());
+        cJSON_AddNumberToObject(item, "attempts", task.attempts);
+        cJSON_AddItemToArray(root, item);
+        ++written;
+    }
+    char* raw = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (raw == nullptr) {
+        return;
+    }
+    Settings settings(kCacheNs, true);
+    settings.SetString(kCacheKey, raw);
+    cJSON_free(raw);
+}
+
+// 服务端结果合并进缓存：同 id 以服务端为准，新题追加。
+void MergeCache(std::vector<MathTask>& cache,
+                const std::vector<MathTask>& server) {
+    for (const auto& item : server) {
+        bool replaced = false;
+        for (auto& local : cache) {
+            if (!item.id.empty() && local.id == item.id) {
+                local = item;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            cache.push_back(item);
+        }
+    }
+    // 按日期倒序，只留最近若干条。
+    std::stable_sort(cache.begin(), cache.end(),
+                     [](const MathTask& a, const MathTask& b) {
+                         return a.date > b.date;
+                     });
+    if (cache.size() > kMaxCachedTasks) {
+        cache.resize(kMaxCachedTasks);
+    }
+}
+
 }  // namespace
 
 std::string MathClient::Today() {
@@ -287,8 +366,13 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         "/api/device/v1/math/tasks?all=1",
         "/api/device/v1/math/tasks",
     };
+    std::vector<MathTask> cached;
+    LoadCache(cached);
+    // 有缓存就只试第一种口径：历史已经在本地，多看几个口径只会更慢。
+    const size_t tries = cached.empty() ? (sizeof(candidates) / sizeof(candidates[0])) : 1;
     int count = 0;
-    for (const auto& candidate : candidates) {
+    for (size_t i = 0; i < tries; ++i) {
+        const auto& candidate = candidates[i];
         std::string attempt_error;
         const int got = fetchOnce(candidate, attempt_error);
         if (got > 0) {
@@ -307,7 +391,38 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
             error = attempt_error;
         }
     }
-    ESP_LOGI(TAG, "fetched %d math tasks", count);
+    // 当天一条都没有：往回翻最近 3 天，把历史补进缓存（后端只按 date 过滤时尤其有用）。
+    if (count == 0 && cached.empty() && !date.empty()) {
+        const time_t now = time(nullptr);
+        for (int days = 1; days <= 3 && count == 0; ++days) {
+            const time_t back = now - static_cast<time_t>(days) * 86400;
+            struct tm tm_back = {};
+            if (localtime_r(&back, &tm_back) == nullptr) {
+                break;
+            }
+            char day_buf[16];
+            strftime(day_buf, sizeof(day_buf), "%Y-%m-%d", &tm_back);
+            const std::string path = "/api/device/v1/math/tasks?date=" +
+                                     UrlEncode(day_buf);
+            std::string back_error;
+            const int got = fetchOnce(path, back_error);
+            if (got > 0) {
+                count = got;
+                ESP_LOGI(TAG, "picked up %d historical math tasks from %s",
+                         got, day_buf);
+                break;
+            }
+        }
+    }
+
+    {
+        std::vector<MathTask> server_tasks = std::move(tasks);
+        MergeCache(cached, server_tasks);
+        tasks = std::move(cached);
+        SaveCache(tasks);
+    }
+    ESP_LOGI(TAG, "fetched %d from server, %u total after merge", count,
+             static_cast<unsigned>(tasks.size()));
     return true;
 }
 
