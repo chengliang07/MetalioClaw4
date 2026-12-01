@@ -272,27 +272,36 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         return static_cast<int>(tasks.size());
     };
 
-    std::string path = "/api/device/v1/math/tasks";
+    // 一次请求就要拿到「今天 + 历史」：带上 include_past=1，避免空列表时
+    // 再补一次请求（那是页面加载慢的主因）。后台不支持时再退回老口径。
+    std::string path = "/api/device/v1/math/tasks?include_past=1";
     if (!date.empty()) {
-        path += "?date=" + UrlEncode(date);
+        path += "&date=" + UrlEncode(date);
     }
     int count = fetchOnce(path, error);
     if (count < 0) {
-        return false;
+        // 老后台不认 include_past 时可能直接报错，退回只按日期查。
+        ESP_LOGW(TAG, "include_past failed, fallback to date only");
+        path = "/api/device/v1/math/tasks";
+        if (!date.empty()) {
+            path += "?date=" + UrlEncode(date);
+        }
+        count = fetchOnce(path, error);
+        if (count < 0) {
+            return false;
+        }
     }
-    // 当天没任务时再不带日期拉一次：后台可能按自己的日期/周期给数据，
-    // 避免老师已推送但设备这天查不到。
     if (count == 0 && !date.empty()) {
         ESP_LOGW(TAG, "no tasks for %s, retry without date filter",
                  date.c_str());
         std::string retry_error;
         const int retry_count =
-            fetchOnce("/api/device/v1/math/tasks", retry_error);
-        if (retry_count < 0) {
+            fetchOnce("/api/device/v1/math/tasks?include_past=1", retry_error);
+        if (retry_count >= 0) {
+            count = retry_count;
+        } else {
             ESP_LOGW(TAG, "retry without date failed: %s",
                      retry_error.c_str());
-        } else {
-            count = retry_count;
         }
     }
     ESP_LOGI(TAG, "fetched %d math tasks", count);

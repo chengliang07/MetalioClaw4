@@ -1,5 +1,6 @@
 #include "math_screen.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -85,6 +86,8 @@ std::atomic<bool> s_fetch_busy{false};
 std::atomic<bool> s_upload_busy{false};
 
 void BuildList();
+// 今天的任务排前面，其余按日期倒序（历史任务也要能看到）。
+void SortTasks();
 void ShowDetail(size_t index);
 void ShowList();
 void RefreshDetailText();
@@ -219,6 +222,22 @@ void ApplyPhase(Phase phase) {
 // ---------------------------------------------------------------------------
 // 列表
 // ---------------------------------------------------------------------------
+void SortTasks() {
+    if (s_tasks.size() < 2) {
+        return;
+    }
+    const std::string today = MathClient::Today();
+    std::stable_sort(s_tasks.begin(), s_tasks.end(),
+                     [&today](const MathTask& a, const MathTask& b) {
+                         const bool a_today = !today.empty() && a.date == today;
+                         const bool b_today = !today.empty() && b.date == today;
+                         if (a_today != b_today) {
+                             return a_today;
+                         }
+                         return a.date > b.date;
+                     });
+}
+
 void BuildList() {
     if (s_ui.list == nullptr) {
         return;
@@ -382,6 +401,7 @@ void PostFetch(FetchResult* result) {
                     return;
                 }
                 s_tasks = std::move(resolved->tasks);
+                SortTasks();
                 BuildList();
                 // 页面只显示中文；原始响应摘要只进日志，不给学生看。
                 SetListStatus(s_tasks.empty()
@@ -793,7 +813,6 @@ void OnScreenDeleted(lv_event_t* event) {
     }
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_tasks.clear();
     s_wav.clear();
     s_ui = Ui{};
 }
@@ -975,6 +994,8 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_fetch_busy.store(false, std::memory_order_release);
         s_upload_busy.store(false, std::memory_order_release);
         ESP_LOGI(TAG, "load: building list");
+        // 先用上一次的缓存列表秒出页面，再异步刷新。
+        SortTasks();
         ShowList();
         ESP_LOGI(TAG, "load: starting fetch");
         StartFetch();
