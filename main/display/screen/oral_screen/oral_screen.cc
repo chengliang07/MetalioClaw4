@@ -1294,11 +1294,20 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         s_user_transcript_closed.store(true, std::memory_order_release);
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
         if (s_user_pending.exchange(false, std::memory_order_acq_rel)) {
-            // 没有增量、只给了整句：回填占位气泡
-            if (cJSON_IsString(text) && text->valuestring != nullptr &&
-                text->valuestring[0] != '\0') {
-                post_ui(session, State::Answering, "思考中…", BubbleRole::User,
-                        text->valuestring, false, false, false, false, true);
+            // done 里的整句是 ASR 事后清洗过的版本（会把学生说错的语法改对）。
+            // 逐字快照才是原话：气泡里已经有正文时，绝不拿整句覆盖。
+            bool has_real_text = false;
+            {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                has_real_text = !s_user_text.empty() && s_user_text != "…";
+            }
+            if (!has_real_text) {
+                // 没有增量、只给了整句：回填占位气泡
+                if (cJSON_IsString(text) && text->valuestring != nullptr &&
+                    text->valuestring[0] != '\0') {
+                    post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                            text->valuestring, false, false, false, false, true);
+                }
             }
             s_user_streamed.store(false, std::memory_order_release);
         } else if (s_user_streamed.exchange(false, std::memory_order_acq_rel)) {
@@ -1308,7 +1317,15 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                     BubbleRole::Assistant, nullptr, false, false, false, true);
         } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
                    text->valuestring[0] != '\0') {
-            post_ui(session, State::Answering, "思考中…", BubbleRole::User, text->valuestring);
+            bool has_real_text = false;
+            {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                has_real_text = !s_user_text.empty() && s_user_text != "…";
+            }
+            if (!has_real_text) {
+                post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                        text->valuestring);
+            }
         }
     } else if (std::strcmp(type, "relay.response.start") == 0) {
         s_barge_detection_requested.store(true, std::memory_order_release);
