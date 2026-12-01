@@ -668,6 +668,26 @@ bool post_ui(uint32_t session, State state, const char* status,
                     return;
                 }
                 ESP_LOGI(TAG, "user bubble new turn=%u", (unsigned)item->turn);
+                // 最后一道保险：同一条内容被重复投递（相同/互相包含）时不再新建。
+                // 8 秒内出现两次一样的句子，几乎必然是同一句被拆成两轮。
+                if (s_user_text_label != nullptr && s_last_user_update_ms != 0 &&
+                    now_ui - s_last_user_update_ms < 8000) {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    if (!s_user_text.empty() && s_user_text != "…" &&
+                        (s_user_text == item->append ||
+                         s_user_text.find(item->append) != std::string::npos ||
+                         item->append.find(s_user_text) != std::string::npos)) {
+                        if (item->append.size() > s_user_text.size()) {
+                            s_user_text = item->append;
+                            lv_label_set_text(s_user_text_label, s_user_text.c_str());
+                            resize_bubble(s_user_text_bubble, s_user_text_label,
+                                          s_user_text.c_str(), true);
+                        }
+                        s_last_user_update_ms = now_ui;
+                        ESP_LOGW(TAG, "user bubble dup skipped");
+                        return;
+                    }
+                }
             }
             // generation 只用来丢弃过期的流式文本；用户气泡是结构性消息，
             // 晚一拍到也必须在，否则最终会被 response.start 的 generation++
