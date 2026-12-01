@@ -409,7 +409,9 @@ void StartFetch() {
     if (s_busy.exchange(true)) {
         return;
     }
-    SetStatus(I18n::T("加载计划..."));
+    if (s_tasks.empty()) {
+        SetStatus(I18n::T("加载计划..."));
+    }
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
     const std::string period = s_period;
@@ -997,7 +999,7 @@ void OnScreenDeleted(lv_event_t* event) {
     }
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_tasks.clear();
+    // 保留 s_tasks 作为下次进入的缓存，进来先画再刷。
     s_wav.clear();
     s_ui = Ui{};
 }
@@ -1096,6 +1098,7 @@ void PlanScreen::LifecycleCallback(screen_lifecycle_event_t event) {
                                       lv_color_hex(0x1E2A45), LV_PART_MAIN);
         }
         ApplyPhase(Phase::List);
+        BuildList();
         StartFetch();
     } else {
         ESP_LOGI(TAG, "unload: plan_screen");
