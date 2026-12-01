@@ -78,6 +78,8 @@ enum class PetMood : uint8_t {
     StompR,
     Heart,
     Wink,
+    Yawn,
+    YawnBig,
 };
 
 const char* PetImagePath(PetMood mood, bool egg) {
@@ -112,6 +114,10 @@ const char* PetImagePath(PetMood mood, bool egg) {
             return "A:ic_pet_heart.spng";
         case PetMood::Wink:
             return "A:ic_pet_wink.spng";
+        case PetMood::Yawn:
+            return "A:ic_pet_yawn.spng";
+        case PetMood::YawnBig:
+            return "A:ic_pet_yawn_big.spng";
         case PetMood::Idle:
         default:
             return "A:ic_pet_idle.spng";
@@ -182,6 +188,10 @@ uint32_t s_reply_until_ms = 0;
 DeviceState s_voice_state = kDeviceStateUnknown;
 bool s_voice_enabled = false;
 bool s_voice_paused_for_menu = false;
+// 哈欠动画：睁眼半闭 → 张大嘴 → 收回去；要睡了就在收尾时直接睡。
+int s_yawn_step = 0;
+lv_timer_t* s_yawn_timer = nullptr;
+bool s_sleep_after_yawn = false;
 lv_timer_t* s_voice_timer = nullptr;
 
 void StartIdleMotion();
@@ -1108,6 +1118,58 @@ void PlayWave() {
     lv_anim_start(&anim);
 }
 
+// 哈欠 / 伸懒腰：用逐帧切换做出「张嘴—收回」的节奏。
+void OnYawnTick(lv_timer_t* /*timer*/) {
+    lv_obj_t* body = s_ui.body;
+    if (!s_screen_active.load(std::memory_order_relaxed) || body == nullptr) {
+        if (s_yawn_timer != nullptr) {
+            lv_timer_delete(s_yawn_timer);
+            s_yawn_timer = nullptr;
+        }
+        return;
+    }
+    ++s_yawn_step;
+    if (s_yawn_step == 1) {
+        s_mood = PetMood::Yawn;
+        lv_image_set_src(body, PetImagePath(PetMood::Yawn, false));
+        lv_obj_set_style_transform_scale_y(body, s_body_scale_base * 98 / 100,
+                                           LV_PART_MAIN);
+        return;
+    }
+    if (s_yawn_step == 2) {
+        s_mood = PetMood::YawnBig;
+        lv_image_set_src(body, PetImagePath(PetMood::YawnBig, false));
+        lv_obj_set_style_transform_scale_y(body, s_body_scale_base * 103 / 100,
+                                           LV_PART_MAIN);
+        lv_obj_set_y(body, s_body_base_y + 4);
+        return;
+    }
+    // 收回
+    lv_timer_delete(s_yawn_timer);
+    s_yawn_timer = nullptr;
+    lv_obj_set_style_transform_scale_y(body, s_body_scale_base, LV_PART_MAIN);
+    lv_obj_set_y(body, s_body_base_y);
+    if (s_sleep_after_yawn) {
+        s_sleep_after_yawn = false;
+        ApplyFace(PetMood::Sleep);
+        return;
+    }
+    ApplyFace(s_has_transient ? s_transient_face : s_base_mood);
+}
+
+void PlayYawn(bool sleep_after) {
+    if (s_ui.body == nullptr || IsEggStage()) {
+        return;
+    }
+    if (s_yawn_timer != nullptr) {
+        s_sleep_after_yawn = s_sleep_after_yawn || sleep_after;
+        return;
+    }
+    s_sleep_after_yawn = sleep_after;
+    s_yawn_step = 0;
+    s_yawn_timer = lv_timer_create(OnYawnTick, 320, nullptr);
+}
+
 // 伸懒腰：两只手平举，身体跟着拔高。
 void PlayStretch() {
     lv_obj_t* body = s_ui.body;
@@ -1185,6 +1247,11 @@ void PlayTurn() {
 // 随机互动：在舞台内左右走动、无聊时打盹、偶尔好奇/思考。
 void SleepNow() {
     s_has_transient = false;
+    // 先打个哈欠再睡，比直接闭眼自然。
+    if (s_yawn_timer == nullptr) {
+        PlayYawn(true);
+        return;
+    }
     ApplyFace(PetMood::Sleep);
 }
 
@@ -1233,8 +1300,10 @@ void PlayRandomReaction() {
         WalkToRandom();
     } else if (roll < 40) {
         PlayPetRoll();       // 跳一下
-    } else if (roll < 58) {
+    } else if (roll < 52) {
         PlayWave();          // 一只手平举
+    } else if (roll < 62) {
+        PlayYawn(false);     // 打个哈欠
     } else if (roll < 74) {
         PlayBow();           // 低头弯腰
     } else if (roll < 86) {
