@@ -420,6 +420,8 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
     }
 
     PodcastList result;
+    size_t list_play_url_count = 0;
+    std::string list_play_url_host;
     const cJSON* item = nullptr;
     cJSON_ArrayForEach(item, array) {
         if (!cJSON_IsObject(item)) {
@@ -438,6 +440,10 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
         // 直连 CDN（*.supabase.co）也收：设备能连就最快，连不上会自动降级回 /play。
         const char* list_play_url = JsonString(item, "play_url", "url");
         if (list_play_url[0] != '\0' && !podcast.id.empty()) {
+            ++list_play_url_count;
+            if (list_play_url_host.empty()) {
+                list_play_url_host = HostOfUrl(list_play_url);
+            }
             PodcastPlayInfo info;
             info.ok = true;
             info.url = list_play_url;
@@ -469,6 +475,10 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
             result.push_back(std::move(podcast));
         }
     }
+    ESP_LOGI(TAG, "list parsed: items=%u with_play_url=%u first_host=%s",
+             static_cast<unsigned>(result.size()),
+             static_cast<unsigned>(list_play_url_count),
+             list_play_url_host.empty() ? "-" : list_play_url_host.c_str());
     cJSON_Delete(root);
     {
         std::lock_guard<std::mutex> lock(s_list_cache_mutex);
