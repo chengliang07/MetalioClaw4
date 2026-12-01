@@ -587,8 +587,12 @@ bool post_ui(uint32_t session, State state, const char* status,
             }
             // 服务端在转写结束时给完整文本：直接覆盖这一轮 AI 气泡的内容，
             // 逐字增量实测会漏结尾（屏幕上 AI 字幕不完整）。
-            if (item->final_text && item->role == BubbleRole::Assistant &&
-                s_text != nullptr) {
+            if (item->final_text && item->role == BubbleRole::Assistant) {
+                if (s_text == nullptr) {
+                    // 气泡已经封口/本轮没有气泡时不要再建一条，
+                    // 否则最后那条完整文本会整段重复一次（第一句重复就是这个）。
+                    return;
+                }
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_answer = item->append;
                 lv_label_set_text(s_text, s_answer.c_str());
@@ -632,7 +636,10 @@ bool post_ui(uint32_t session, State state, const char* status,
                     s_user_text_label != nullptr &&
                     s_last_user_update_ms != 0 &&
                     now_ui - s_last_user_update_ms < 4000;
-                if (s_user_text_label != nullptr &&
+                // 占位 "…" 永远开新气泡：它是“用户又开口了”的显式信号，
+                // 不能被并回上一条（打断后改写上一条字幕就是这个原因）。
+                const bool is_placeholder = item->append == "…";
+                if (!is_placeholder && s_user_text_label != nullptr &&
                     (item->turn == s_ui_turn || recent)) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
                     if (item->append_user) {
@@ -2101,7 +2108,8 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_border_width(s_status_pill, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(s_status_pill, lv_color_hex(kColorAccent), LV_PART_MAIN);
     lv_obj_set_style_border_opa(s_status_pill, 70, LV_PART_MAIN);
-    lv_obj_align_to(s_status_pill, s_title, LV_ALIGN_OUT_RIGHT_MID, 14, 0);
+    // 状态胶囊上移一点，与“一丢口语”标题的视觉中线对齐（原来偏下显得错位）。
+    lv_obj_align_to(s_status_pill, s_title, LV_ALIGN_OUT_RIGHT_MID, 14, -8);
 
     s_status_dot = lv_obj_create(s_status_pill);
     screen_strip_obj_chrome(s_status_dot);
@@ -2226,6 +2234,11 @@ void OralScreen::Interrupt() {
     // 太大会把用户打断后说的头几个字一起吞掉。
     s_uplink_mute_until_ms.store(now_ms() + 300, std::memory_order_relaxed);
     clear_tx_queue();
+    // 打断 = 新的一句：必须换 turn id，否则新转写会回填到上一条气泡里
+    // （表现就是“点了打断，上一条字幕被改写”）。
+    s_turn_started.store(false, std::memory_order_release);
+    s_last_speech_ms.store(0, std::memory_order_release);
+    s_turn_seq.fetch_add(1, std::memory_order_acq_rel);
     // 立刻占一个用户气泡：屏幕马上有反馈，不用等模型 VAD + 转写。
     s_user_pending.store(true, std::memory_order_release);
     s_user_pending_ms.store(now_ms(), std::memory_order_release);
