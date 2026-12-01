@@ -96,15 +96,18 @@ void AlarmFireTask(void* arg) {
 // ---- 跨页面 UI：提醒卡片 + "已设闹钟"小图标 ----
 // 必须画在 lv_layer_top 上：任何页面都能看到，不依赖当前页是否有通知栏。
 // 所有 LVGL 操作都通过 lv_async_call 回到 LVGL 线程执行。
+#include <font_awesome.h>
 #include <lvgl.h>
 
+LV_FONT_DECLARE(font_awesome_20_4);
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
 
 namespace {
 lv_obj_t* s_alarm_card = nullptr;
 lv_timer_t* s_alarm_card_timer = nullptr;
-lv_obj_t* s_alarm_indicator = nullptr;
+lv_obj_t* s_alarm_indicator = nullptr;  // 数字
+lv_obj_t* s_alarm_icon = nullptr;       // 闹钟图标
 
 void HideCardNow() {
     if (s_alarm_card_timer != nullptr) {
@@ -179,23 +182,34 @@ void UpdateIndicatorAsync(void* arg) {
         return;
     }
     if (count <= 0) {
+        if (s_alarm_icon != nullptr) {
+            lv_obj_delete(s_alarm_icon);
+            s_alarm_icon = nullptr;
+        }
         if (s_alarm_indicator != nullptr) {
             lv_obj_delete(s_alarm_indicator);
             s_alarm_indicator = nullptr;
         }
         return;
     }
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "⏰ %d", count);
+
+    // 图标用 font_awesome（puhui 里没有 emoji 字形，直接用 "â°" 只会剩下数字）
+    if (s_alarm_icon == nullptr) {
+        s_alarm_icon = lv_label_create(top);
+        lv_label_set_text(s_alarm_icon, FONT_AWESOME_ALARM_CLOCK);
+        lv_obj_set_style_text_font(s_alarm_icon, &font_awesome_20_4, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_alarm_icon, lv_color_hex(0xF59E0B), LV_PART_MAIN);
+        // 右上角“蛋”按钮在 (620,0) 96x96；图标再往左一些，避开蛋
+        lv_obj_align(s_alarm_icon, LV_ALIGN_TOP_RIGHT, -196, 30);
+    }
     if (s_alarm_indicator == nullptr) {
         s_alarm_indicator = lv_label_create(top);
-        lv_obj_set_style_text_color(s_alarm_indicator, lv_color_hex(0xF59E0B),
-                                    LV_PART_MAIN);
-        lv_obj_set_style_text_font(s_alarm_indicator, &font_puhui_20_4,
-                                   LV_PART_MAIN);
-        // 右上角“蛋”按钮在 (620,0) 96x96，闹钟图标放在它左侧
-        lv_obj_align(s_alarm_indicator, LV_ALIGN_TOP_RIGHT, -118, 26);
+        lv_obj_set_style_text_font(s_alarm_indicator, &font_puhui_20_4, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_alarm_indicator, lv_color_hex(0xF59E0B), LV_PART_MAIN);
+        lv_obj_align(s_alarm_indicator, LV_ALIGN_TOP_RIGHT, -172, 30);
     }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%d", count);
     lv_label_set_text(s_alarm_indicator, buf);
 }
 }  // namespace
