@@ -83,6 +83,9 @@ std::atomic<bool> s_active{false};
 std::atomic<bool> s_stop_recording{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<bool> s_fetch_busy{false};
+// 列表请求看门狗：卡住就把 busy 放开，别让页面一直停在「正在加载…」
+lv_timer_t* s_fetch_watch = nullptr;
+uint32_t s_fetch_start_ms = 0;
 std::atomic<bool> s_upload_busy{false};
 
 void BuildList();
@@ -93,6 +96,7 @@ void ShowList();
 void RefreshDetailText();
 void ApplyPhase(Phase phase);
 void StartFetch();
+void OnFetchWatch(lv_timer_t* timer);
 void StartRecording();
 void StopRecording();
 void StartUpload();
@@ -414,10 +418,34 @@ void PostFetch(FetchResult* result) {
     }
 }
 
-void StartFetch() {
-    if (s_fetch_busy.exchange(true)) {
+void OnFetchWatch(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed)) {
         return;
     }
+    if (!s_fetch_busy.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const uint32_t elapsed = lv_tick_elaps(s_fetch_start_ms);
+    if (elapsed > 15000) {
+        ESP_LOGW(TAG, "fetch watchdog: stuck %ums, release", elapsed);
+        s_fetch_busy.store(false, std::memory_order_release);
+        SetListStatus(I18n::T("网络有点慢，点刷新重试"));
+    } else if (elapsed > 8000) {
+        SetListStatus(I18n::T("网络有点慢，正在重试…"));
+    }
+}
+
+void StartFetch() {
+    if (s_fetch_busy.exchange(true)) {
+        // 上一次还卡着：超过 15 秒就强制放开重试，否则永远刷不出来。
+        if (lv_tick_elaps(s_fetch_start_ms) < 15000) {
+            return;
+        }
+        ESP_LOGW(TAG, "fetch stuck >15s, retry anyway");
+        s_fetch_busy.store(false, std::memory_order_release);
+        s_fetch_busy.store(true, std::memory_order_release);
+    }
+    s_fetch_start_ms = lv_tick_get();
     if (s_tasks.empty()) {
         SetListStatus(I18n::T("正在加载…"));
     }
@@ -1001,6 +1029,9 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         ShowList();
         ESP_LOGI(TAG, "load: starting fetch");
         StartFetch();
+        if (s_fetch_watch == nullptr) {
+            s_fetch_watch = lv_timer_create(OnFetchWatch, 1000, nullptr);
+        }
     } else {
         ESP_LOGI(TAG, "unload: math_screen");
         s_stop_recording.store(true, std::memory_order_release);
@@ -1008,5 +1039,9 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_fetch_busy.store(false, std::memory_order_release);
         s_upload_busy.store(false, std::memory_order_release);
+        if (s_fetch_watch != nullptr) {
+            lv_timer_delete(s_fetch_watch);
+            s_fetch_watch = nullptr;
+        }
     }
 }
