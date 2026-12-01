@@ -31,7 +31,7 @@ constexpr int32_t kPanelSize = 720;
 constexpr int kSampleRate = 16000;
 constexpr int kSamplesPerFrame = kSampleRate * 60 / 1000;
 constexpr int kBytesPerSample = 2;
-constexpr int kMaxRecordSeconds = 60;
+constexpr int kMaxRecordSeconds = 30;
 constexpr size_t kMaxRecordBytes =
     static_cast<size_t>(kSampleRate) * kBytesPerSample * kMaxRecordSeconds;
 constexpr int kMinRecordMs = 800;
@@ -73,6 +73,10 @@ std::atomic<bool> s_active{false};
 std::atomic<bool> s_stop_recording{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<bool> s_busy{false};
+std::atomic<uint32_t> s_upload_gen{0};
+lv_timer_t* s_busy_timer = nullptr;
+uint32_t s_busy_start_ms = 0;
+bool s_busy_for_edit = false;
 Phase s_phase = Phase::List;
 
 void BuildList();
@@ -606,8 +610,49 @@ void CancelRecording() {
 // ---------------------------------------------------------------------------
 // 上传
 // ---------------------------------------------------------------------------
+constexpr uint32_t kUploadGiveUpMs = 90000;
+
+void StopBusyTimer() {
+    if (s_busy_timer != nullptr) {
+        lv_timer_delete(s_busy_timer);
+        s_busy_timer = nullptr;
+    }
+}
+
+void OnBusyTick(lv_timer_t* /*timer*/) {
+    const uint32_t elapsed = lv_tick_elaps(s_busy_start_ms);
+    if (elapsed >= kUploadGiveUpMs) {
+        // 等太久了：撤掉等待态，别把页面锁死；后台仍可能稍后落库，刷新即可。
+        s_upload_gen.fetch_add(1, std::memory_order_acq_rel);
+        s_busy.store(false, std::memory_order_release);
+        StopBusyTimer();
+        ApplyPhase(Phase::List);
+        SetStatus(I18n::T("处理超时了，稍后点刷新看看"));
+        SetEditStatus(I18n::T("处理超时了，稍后点刷新看看"));
+        return;
+    }
+    const char* text = I18n::T("正在上传录音…");
+    if (elapsed > 25000) {
+        text = I18n::T("后台还在拆条，请稍等…");
+    } else if (elapsed > 8000) {
+        text = I18n::T("正在识别语音…");
+    }
+    SetStatus(text);
+    if (s_busy_for_edit) {
+        SetEditStatus(text);
+    }
+}
+
+void StartBusyTimer(bool for_edit) {
+    s_busy_for_edit = for_edit;
+    s_busy_start_ms = lv_tick_get();
+    StopBusyTimer();
+    s_busy_timer = lv_timer_create(OnBusyTick, 1000, nullptr);
+}
+
 struct UploadResult {
     uint32_t session = 0;
+    uint32_t gen = 0;
     bool ok = false;
     bool for_edit = false;
     std::string error;
@@ -625,10 +670,13 @@ void PostUpload(UploadResult* result) {
                 std::unique_ptr<UploadResult> resolved(
                     static_cast<UploadResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                    s_session.load(std::memory_order_relaxed) ||
+                    resolved->gen !=
+                        s_upload_gen.load(std::memory_order_relaxed)) {
                     return;
                 }
                 s_busy.store(false, std::memory_order_release);
+                StopBusyTimer();
                 if (!resolved->ok) {
                     if (!resolved->for_edit && !resolved->wav.empty()) {
                         // 保留录音，退回「取消 / 确认上传」，学生可以直接重传。
@@ -678,8 +726,10 @@ void StartUpload() {
 
     auto* context = new UploadResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->gen = s_upload_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     context->period = s_period;
     context->date = PlanClient::Today();
+    StartBusyTimer(false);
     context->wav = std::move(s_wav);
     s_wav.clear();
     if (xTaskCreate(
@@ -713,7 +763,9 @@ void StartEditUpload() {
 
     auto* context = new UploadResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->gen = s_upload_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     context->for_edit = true;
+    StartBusyTimer(true);
     context->id = s_tasks[s_edit_index].id;
     context->task = s_tasks[s_edit_index];
     context->wav = std::move(s_wav);

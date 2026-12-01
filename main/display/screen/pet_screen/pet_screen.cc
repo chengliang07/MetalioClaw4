@@ -173,9 +173,6 @@ PetMood s_pending_reaction = PetMood::Idle;
 std::string s_status_text;
 bool s_bubble_reply = false;
 uint32_t s_reply_until_ms = 0;
-// “加载中…”只在开局几秒内显示，请求卡住也不会一直挂着。
-uint32_t s_loading_until_ms = 0;
-
 
 
 // 语音对话：与聊天页/数字人页共用 Application 的唤醒词、协议与 TTS 播放链路，
@@ -826,13 +823,6 @@ void UpdateBubble() {
         }
         s_bubble_reply = false;
     }
-    // 加载提示有时间上限，避免接口卡住时一直停在“加载中”。
-    if (s_loading_until_ms != 0 &&
-        static_cast<int32_t>(lv_tick_get() - s_loading_until_ms) < 0) {
-        SetSubtitle(I18n::T("加载中..."), kColorSubtle);
-        return;
-    }
-    s_loading_until_ms = 0;
     if (!s_status_text.empty()) {
         SetSubtitle(s_status_text.c_str(), kColorText);
         return;
@@ -905,7 +895,7 @@ void StopIdleTimer() {
 }
 
 bool IsEggStage() {
-    return s_stage.empty() || s_stage == "egg";
+    return s_stage == "egg";
 }
 
 void AnimSetY(void* var, int32_t value) {
@@ -1696,8 +1686,6 @@ void PostRequestResult(RequestResult* result) {
             [](void* data) {
                 std::unique_ptr<RequestResult> resolved(
                     static_cast<RequestResult*>(data));
-                // 请求有结果就撤掉加载提示，哪怕这次结果被丢弃。
-                s_loading_until_ms = 0;
                 if (!IsCurrentRequest(*resolved)) {
                     return;
                 }
@@ -1722,12 +1710,6 @@ void StartWorker(RequestKind kind) {
         return;
     }
 
-    // 有缓存时静默刷新，避免重新进入页面先闪一下“加载中”。
-    if (!s_has_state) {
-        s_status_text.clear();
-        s_loading_until_ms = lv_tick_get() + 3000;
-        UpdateBubble();
-    }
 
     if (CreateWorkerTask(
             [](void* arg) {
@@ -1883,7 +1865,6 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_last_active_ms = lv_tick_get() - kWakeHintQuietMs;
         s_has_transient = false;
         s_has_pending_reaction = false;
-        s_loading_until_ms = 0;
         StartIdleTimer();
         if (s_has_state) {
             SetState(s_state);
