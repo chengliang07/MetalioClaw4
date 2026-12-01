@@ -62,10 +62,14 @@ constexpr uint32_t kColorText = 0xF8FAFC;
 constexpr uint32_t kColorSubtle = 0x94A3B8;
 constexpr uint32_t kColorDanger = 0xF87171;
 constexpr uint32_t kColorDone = 0x4ADE80;
-// 列表筛选：数学 / 英语 / 其余都归到读书（原来这里是倍速三档）。
+// 列表筛选：数学 / 英语 / 其余都归到读书。
 enum class PodcastCategory { Math = 0, English = 1, Reading = 2 };
 constexpr size_t kCategoryCount = 3;
 PodcastCategory s_category = PodcastCategory::Reading;
+// 单个倍速按钮：点一下在 0.8 / 1.0 / 1.2 之间轮播。
+constexpr float kSpeedOptions[] = {0.8f, 1.0f, 1.2f};
+constexpr size_t kSpeedOptionCount =
+    sizeof(kSpeedOptions) / sizeof(kSpeedOptions[0]);
 
 struct PodcastUi {
     lv_obj_t* screen = nullptr;
@@ -78,6 +82,8 @@ struct PodcastUi {
     lv_obj_t* time_label = nullptr;
     lv_obj_t* category_btn[kCategoryCount] = {};
     lv_obj_t* category_label[kCategoryCount] = {};
+    lv_obj_t* speed_btn = nullptr;
+    lv_obj_t* speed_label = nullptr;
     lv_timer_t* progress_timer = nullptr;
 };
 
@@ -687,6 +693,30 @@ void SetStatusDirect(const char* text) {
     if (s_ui.status != nullptr) {
         lv_label_set_text(s_ui.status, text != nullptr ? text : "");
     }
+}
+
+// 单按钮倍速：显示当前档位，点一次切到下一档。
+void UpdateSpeedUi() {
+    if (s_ui.speed_label == nullptr) {
+        return;
+    }
+    char text[16] = {};
+    std::snprintf(text, sizeof(text), "%.1fx",
+                  static_cast<double>(PodcastPlayer::GetSpeed()));
+    lv_label_set_text(s_ui.speed_label, text);
+}
+
+void OnSpeedClicked(lv_event_t* /*event*/) {
+    const float current = PodcastPlayer::GetSpeed();
+    size_t index = 0;
+    for (size_t i = 0; i < kSpeedOptionCount; ++i) {
+        if (current <= kSpeedOptions[i] + 0.01f) {
+            index = i;
+            break;
+        }
+    }
+    PodcastPlayer::SetSpeed(kSpeedOptions[(index + 1) % kSpeedOptionCount]);
+    UpdateSpeedUi();
 }
 
 lv_obj_t* CreateActionButton(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
@@ -1706,13 +1736,19 @@ lv_obj_t* PodcastScreen::Create(lv_obj_t* return_screen) {
                                                                   "读书"};
     for (size_t i = 0; i < kCategoryCount; ++i) {
         lv_obj_t* button = CreateActionButton(
-            screen, 24 + static_cast<int32_t>(i) * 82, 648, 76, 48,
+            screen, 24 + static_cast<int32_t>(i) * 72, 652, 68, 44,
             I18n::T(kCategoryText[i]), OnCategoryClicked,
             reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
         s_ui.category_btn[i] = button;
         s_ui.category_label[i] = lv_obj_get_child(button, 0);
     }
     ApplyCategoryUi();
+
+    // 倍速放在分类右边，占一个位置，点一次轮播 0.8 / 1.0 / 1.2。
+    s_ui.speed_btn = CreateActionButton(screen, 248, 652, 60, 44, "1.0x",
+                                        OnSpeedClicked);
+    s_ui.speed_label = lv_obj_get_child(s_ui.speed_btn, 0);
+    UpdateSpeedUi();
 
     s_ui.progress_timer = lv_timer_create(OnProgressTimer, 500, nullptr);
 
