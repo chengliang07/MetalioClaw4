@@ -155,6 +155,8 @@ int32_t s_mouth_cy = 150;
 int32_t s_brow_cy = 90;
 bool s_has_brows = false;
 std::atomic<bool> s_screen_active{false};
+// 唤醒词自愈节流（录音/切页后偶发没恢复）
+uint32_t s_last_wakeword_check_ms = 0;
 std::atomic<bool> s_busy{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<uint32_t> s_request_generation{0};
@@ -755,6 +757,7 @@ void RefreshVoiceUi() {
 }
 
 void OnVoiceTick(lv_timer_t* /*timer*/) {
+    auto& app = Application::GetInstance();
     if (!s_screen_active.load(std::memory_order_relaxed)) {
         return;
     }
@@ -767,6 +770,14 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
         s_last_active_ms = lv_tick_get();
+    }
+    // 唤醒词自愈：录音、切换页面后偶发没恢复，空闲时补一次 start。
+    if (s_voice_enabled && app.GetDeviceState() == kDeviceStateIdle &&
+        !app.GetAudioService().IsWakeWordRunning() &&
+        lv_tick_elaps(s_last_wakeword_check_ms) > 3000) {
+        s_last_wakeword_check_ms = lv_tick_get();
+        ESP_LOGW(TAG, "wake word lost, re-assert voice ui");
+        app.SetVoiceUiDesired(true);
     }
     RefreshVoiceUi();
 }
@@ -1093,28 +1104,6 @@ void PlayWave() {
     lv_anim_start(&anim);
 }
 
-// 歪头：慢慢侧一下再回正。
-void PlayHeadTilt() {
-    lv_obj_t* body = s_ui.body;
-    if (body == nullptr) {
-        return;
-    }
-    lv_anim_delete(body, nullptr);
-
-    lv_anim_t anim;
-    lv_anim_init(&anim);
-    lv_anim_set_var(&anim, body);
-    lv_anim_set_user_data(&anim, body);
-    lv_anim_set_exec_cb(&anim, AnimSetRotation);
-    lv_anim_set_values(&anim, 0, 150);
-    lv_anim_set_duration(&anim, 240);
-    lv_anim_set_playback_duration(&anim, 320);
-    lv_anim_set_playback_delay(&anim, 460);
-    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
-    lv_anim_set_completed_cb(&anim, FinishMotion);
-    lv_anim_start(&anim);
-}
-
 // 伸懒腰：两只手平举，身体跟着拔高。
 void PlayStretch() {
     lv_obj_t* body = s_ui.body;
@@ -1238,15 +1227,11 @@ void PlayRandomReaction() {
     const uint32_t roll = esp_random() % 100;
     if (roll < 20) {
         WalkToRandom();
-    } else if (roll < 34) {
+    } else if (roll < 40) {
         PlayPetRoll();       // 跳一下
-    } else if (roll < 46) {
-        PlayStomp();         // 左右脚交替跺
     } else if (roll < 58) {
         PlayWave();          // 一只手平举
-    } else if (roll < 70) {
-        PlayHeadTilt();      // 歪头
-    } else if (roll < 78) {
+    } else if (roll < 74) {
         PlayBow();           // 低头弯腰
     } else if (roll < 86) {
         PlayStretch();       // 两只手平举伸懒腰
@@ -1286,12 +1271,8 @@ void OnWanderTick(lv_timer_t* /*timer*/) {
         WalkToRandom();
         return;
     }
-    if (roll < 45) {
+    if (roll < 50) {
         PlayWave();
-        return;
-    }
-    if (roll < 52) {
-        PlayStomp();
         return;
     }
     if (roll < 70) {
@@ -1742,6 +1723,11 @@ void OnPetClicked(lv_event_t* /*event*/) {
         return;
     }
     Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+    // 睡着时点一下先睁眼醒来，不要闭着眼睛做动作。
+    if (s_mood == PetMood::Sleep) {
+        ApplyTransientFace(PetMood::Curious, 2200);
+        return;
+    }
     // 点宠物只做随机互动（走动 / 弹跳 / 开心 / 好奇），不再开语音会话。
     PlayRandomReaction();
 }
@@ -1914,6 +1900,14 @@ void PetScreen::ShowAssistantText(const char* text) {
     s_last_active_ms = lv_tick_get();
     // 回答内容决定说话结束后播哪个表情（开心 / 好奇 / 思考 / 庆祝 / 犯困）。
     NoteAssistantText(text);
+}
+
+void PetScreen::ShowHint(const char* text) {
+    if (!s_screen_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    SetStatus(text != nullptr ? text : "");
+    UpdateBubble();
 }
 
 void PetScreen::ClearText() {
