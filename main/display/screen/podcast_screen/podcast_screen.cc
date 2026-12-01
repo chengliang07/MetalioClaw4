@@ -1705,7 +1705,7 @@ lv_obj_t* PodcastScreen::Create(lv_obj_t* return_screen) {
     screen_make_input_passive(s_ui.status);
 
     s_ui.progress = lv_slider_create(screen);
-    lv_obj_set_size(s_ui.progress, 592, 10);
+    lv_obj_set_size(s_ui.progress, 556, 10);
     lv_obj_set_pos(s_ui.progress, 64, 592);
     s_progress_max = 1;
     lv_slider_set_range(s_ui.progress, 0, 1);
@@ -1728,27 +1728,28 @@ lv_obj_t* PodcastScreen::Create(lv_obj_t* return_screen) {
                                LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.time_label, lv_color_hex(kColorSubtle),
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.time_label, LV_ALIGN_TOP_RIGHT, -64, 606);
+    lv_obj_align(s_ui.time_label, LV_ALIGN_TOP_RIGHT, -136, 604);
     screen_make_input_passive(s_ui.time_label);
+
+    // 倍速：进度条/时间右侧一个按钮，点一次轮播 0.8 / 1.0 / 1.2。
+    s_ui.speed_btn = CreateActionButton(screen, 636, 586, 60, 36, "1.0x",
+                                        OnSpeedClicked);
+    lv_obj_set_style_radius(s_ui.speed_btn, 12, LV_PART_MAIN);
+    s_ui.speed_label = lv_obj_get_child(s_ui.speed_btn, 0);
+    UpdateSpeedUi();
 
     // 分类筛选三档：数学 / 英语 / 读书（其余都归读书），点哪个就筛哪个。
     static constexpr const char* kCategoryText[kCategoryCount] = {"数学", "英语",
                                                                   "读书"};
     for (size_t i = 0; i < kCategoryCount; ++i) {
         lv_obj_t* button = CreateActionButton(
-            screen, 24 + static_cast<int32_t>(i) * 72, 652, 68, 44,
+            screen, 24 + static_cast<int32_t>(i) * 82, 648, 76, 48,
             I18n::T(kCategoryText[i]), OnCategoryClicked,
             reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
         s_ui.category_btn[i] = button;
         s_ui.category_label[i] = lv_obj_get_child(button, 0);
     }
     ApplyCategoryUi();
-
-    // 倍速放在分类右边，占一个位置，点一次轮播 0.8 / 1.0 / 1.2。
-    s_ui.speed_btn = CreateActionButton(screen, 248, 652, 60, 44, "1.0x",
-                                        OnSpeedClicked);
-    s_ui.speed_label = lv_obj_get_child(s_ui.speed_btn, 0);
-    UpdateSpeedUi();
 
     s_ui.progress_timer = lv_timer_create(OnProgressTimer, 500, nullptr);
 
