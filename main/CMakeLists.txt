@@ -323,8 +323,10 @@ execute_process(
     OUTPUT_VARIABLE APP_GIT_COMMIT
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
+# 只统计"已跟踪文件"的改动：未跟踪的临时文件（build.log、草稿）不算 dirty，
+# 否则固件永远显示 dirty=1，失去参考意义。
 execute_process(
-    COMMAND git status --porcelain
+    COMMAND git status --porcelain --untracked-files=no
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE APP_GIT_STATUS
     OUTPUT_STRIP_TRAILING_WHITESPACE

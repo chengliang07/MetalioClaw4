@@ -1,4 +1,4 @@
-# 在任意 worktree 里编译：自动设置 IDF 环境并启用 ccache。
+﻿# 在任意 worktree 里编译：自动设置 IDF 环境并启用 ccache。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
