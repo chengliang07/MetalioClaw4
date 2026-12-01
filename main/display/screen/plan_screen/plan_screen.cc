@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "application.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -152,7 +153,7 @@ void BuildList() {
         const PlanTask& task = s_tasks[i];
         lv_obj_t* card = lv_button_create(s_ui.list);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 648, 92);
+        lv_obj_set_size(card, 588, 92);
         lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF),
@@ -372,6 +373,11 @@ void OnTypeClicked(lv_event_t* /*event*/) {
     ShowKeyboard("");
 }
 
+void OnWakeWordForPlan(void* /*arg*/) {
+    // 页面切过去之后再唤起，避免在旧页面上开会话。
+    Application::GetInstance().WakeWordInvoke("你好一丢");
+}
+
 void OnSayClicked(lv_event_t* /*event*/) {
     // 去猫头鹰那儿说，说完由 MCP 落库并自动回到计划丢。
     PetScreen::ShowHint(I18n::T("跟我说说今天的计划，我帮你记下来"));
@@ -388,6 +394,14 @@ void OnSayClicked(lv_event_t* /*event*/) {
     if (old_screen != nullptr && old_screen != target) {
         lv_obj_delete_async(old_screen);
     }
+    // 切到猫头鹰后自动开麦，用户不用再喊唤醒词。
+    lv_timer_t* timer = lv_timer_create(
+        [](lv_timer_t* t) {
+            lv_timer_delete(t);
+            OnWakeWordForPlan(nullptr);
+        },
+        500, nullptr);
+    (void)timer;
 }
 
 // ---------------------------------------------------------------------------
@@ -426,9 +440,6 @@ void PostFetch(FetchResult* result) {
 void StartFetch() {
     if (s_busy.exchange(true)) {
         return;
-    }
-    if (s_tasks.empty()) {
-        SetStatus(I18n::T("加载计划..."));
     }
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
@@ -744,8 +755,8 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 20, 96);
-    lv_obj_set_size(s_ui.list, 680, 470);
+    lv_obj_set_pos(s_ui.list, 46, 96);
+    lv_obj_set_size(s_ui.list, 628, 470);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 10, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);

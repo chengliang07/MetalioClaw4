@@ -198,13 +198,15 @@ void BuildRows() {
         lv_obj_set_style_border_color(card, lv_color_hex(0x233252),
                                       LV_PART_MAIN);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        // 整行都能点：打勾区域太小不好按。
+        lv_obj_add_event_cb(card, OnToggleClicked, LV_EVENT_CLICKED,
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
 
         // 小方块勾选框：完成后打对勾。
         lv_obj_t* box = lv_button_create(card);
         lv_obj_remove_style_all(box);
-        lv_obj_set_pos(box, 24, 28);
-        lv_obj_set_size(box, 40, 40);
+        lv_obj_set_pos(box, 18, 22);
+        lv_obj_set_size(box, 52, 52);
         lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
         lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
         StyleCheckBox(box, task.done);

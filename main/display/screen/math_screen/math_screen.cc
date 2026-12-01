@@ -418,7 +418,9 @@ void StartFetch() {
     if (s_fetch_busy.exchange(true)) {
         return;
     }
-    SetListStatus(I18n::T("加载讲题任务..."));
+    if (s_tasks.empty()) {
+        SetListStatus(I18n::T("正在加载…"));
+    }
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
     if (xTaskCreate(
