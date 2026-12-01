@@ -715,10 +715,13 @@ void LaunchPlan(screen_lifecycle_cb_t lifecycle_cb) {
     // 注意：old_scr 是「返回」目标，不能在这里删，否则返回时是野指针。
 }
 void LaunchMath(screen_lifecycle_cb_t lifecycle_cb) {
+    ESP_LOGI(TAG_HOME, "LaunchMath: begin");
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* app = MathScreen::Create(old_scr);
+    ESP_LOGI(TAG_HOME, "LaunchMath: created=%p", static_cast<void*>(app));
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
+    ESP_LOGI(TAG_HOME, "LaunchMath: loaded");
     // 注意：old_scr 是「返回」目标，不能在这里删，否则返回时是野指针。
 }
 void LaunchCheckin(screen_lifecycle_cb_t lifecycle_cb) {
