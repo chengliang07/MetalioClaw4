@@ -58,6 +58,8 @@ constexpr int32_t kAvatarGap = 8;
 constexpr int32_t kMaxMessages = 12;
 constexpr const char* kRelayUrl =
     "wss://oemsbxavqkmtuyasxsba.supabase.co/functions/v1/oral-coach-relay-probe";
+// 进页面立刻显示的本地开场白（不走网络，0 延迟）。
+constexpr char kLocalGreeting[] = "Hi! Ready to practice? 你好，我们开始练习吧。";
 constexpr int kInputSampleRate = 16000;
 constexpr int kInputFrameMs = 100;
 constexpr int kInputSamples = kInputSampleRate * kInputFrameMs / 1000;
@@ -1292,11 +1294,20 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         s_user_transcript_closed.store(true, std::memory_order_release);
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
         if (s_user_pending.exchange(false, std::memory_order_acq_rel)) {
-            // 没有增量、只给了整句：回填占位气泡
-            if (cJSON_IsString(text) && text->valuestring != nullptr &&
-                text->valuestring[0] != '\0') {
-                post_ui(session, State::Answering, "思考中…", BubbleRole::User,
-                        text->valuestring, false, false, false, false, true);
+            // done 里的整句是 ASR 事后清洗过的版本（会把学生说错的语法改对）。
+            // 逐字快照才是原话：气泡里已经有正文时，绝不拿整句覆盖。
+            bool has_real_text = false;
+            {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                has_real_text = !s_user_text.empty() && s_user_text != "…";
+            }
+            if (!has_real_text) {
+                // 没有增量、只给了整句：回填占位气泡
+                if (cJSON_IsString(text) && text->valuestring != nullptr &&
+                    text->valuestring[0] != '\0') {
+                    post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                            text->valuestring, false, false, false, false, true);
+                }
             }
             s_user_streamed.store(false, std::memory_order_release);
         } else if (s_user_streamed.exchange(false, std::memory_order_acq_rel)) {
@@ -1306,7 +1317,15 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                     BubbleRole::Assistant, nullptr, false, false, false, true);
         } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
                    text->valuestring[0] != '\0') {
-            post_ui(session, State::Answering, "思考中…", BubbleRole::User, text->valuestring);
+            bool has_real_text = false;
+            {
+                std::lock_guard<std::mutex> lock(s_text_mutex);
+                has_real_text = !s_user_text.empty() && s_user_text != "…";
+            }
+            if (!has_real_text) {
+                post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                        text->valuestring);
+            }
         }
     } else if (std::strcmp(type, "relay.response.start") == 0) {
         s_barge_detection_requested.store(true, std::memory_order_release);
@@ -2191,6 +2210,16 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     s_placeholder_timer = lv_timer_create(placeholder_timer_cb, 500, nullptr);
     set_status_visual(State::Connecting, "连接中…");
 
+    // 本地开场白：进页面立刻显示，不走网络（网络打招呼首字要 10 秒以上）。
+    // 先建一条 AI 气泡，再发一次 reset 把它“封口”，保证第一句真实回答
+    // 会另起一条，而不是拼在问候语后面。
+    {
+        const uint32_t session_id = s_session.load(std::memory_order_acquire);
+        post_ui(session_id, State::Listening, "", BubbleRole::Assistant,
+                kLocalGreeting, false, true, false, false, false, false);
+        post_ui(session_id, State::Listening, "", BubbleRole::Assistant,
+                "", false, true, false, false, false, false);
+    }
     lv_obj_add_event_cb(screen, on_screen_unloaded, LV_EVENT_SCREEN_UNLOADED, nullptr);
     start_session();
     return screen;
