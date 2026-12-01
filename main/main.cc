@@ -279,6 +279,11 @@ extern "C" void app_main(void)
 #endif
     ESP_LOGI(TAG, "@@RESET@@ reason=%d", static_cast<int>(esp_reset_reason()));
 
+    // 时区必须在任何 localtime() 之前设好：显示、日期判断都依赖它。
+    // 固定东八区；DST 在中国大陆不适用。
+    setenv("TZ", "CST-8", 1);
+    tzset();
+
     // Initialize the default event loop
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 

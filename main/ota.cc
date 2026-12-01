@@ -235,12 +235,14 @@ esp_err_t Ota::CheckVersion() {
             // 设置系统时间
             struct timeval tv;
             double ts = timestamp->valuedouble;
-            
-            // 如果有时区偏移，计算本地时间
+
+            // 时间戳本身是 UTC 纪元时间，绝不能叠加 timezone_offset：
+            // 显示时 localtime() 会按 TZ 再加一次，叠加就会整整多/少 8 小时。
             if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000); // 转换分钟为毫秒
+                ESP_LOGI(TAG, "server timezone_offset=%d min (仅记录，不参与对时)",
+                         timezone_offset->valueint);
             }
-            
+
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);

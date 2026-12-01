@@ -100,14 +100,18 @@ void AlarmFireTask(void* arg) {
 #include <lvgl.h>
 
 LV_FONT_DECLARE(font_awesome_20_4);
+LV_FONT_DECLARE(font_awesome_30_4);
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
 
 namespace {
+lv_obj_t* s_alarm_overlay = nullptr;  // 半透明遮罩
 lv_obj_t* s_alarm_card = nullptr;
 lv_timer_t* s_alarm_card_timer = nullptr;
 lv_obj_t* s_alarm_indicator = nullptr;  // 数字
 lv_obj_t* s_alarm_icon = nullptr;       // 闹钟图标
+
+void HideCardNow();
 
 void HideCardNow() {
     if (s_alarm_card_timer != nullptr) {
@@ -118,6 +122,10 @@ void HideCardNow() {
         lv_obj_delete(s_alarm_card);
         s_alarm_card = nullptr;
     }
+    if (s_alarm_overlay != nullptr) {
+        lv_obj_delete(s_alarm_overlay);
+        s_alarm_overlay = nullptr;
+    }
 }
 
 void OnCardClicked(lv_event_t* /*e*/) {
@@ -127,10 +135,7 @@ void OnCardClicked(lv_event_t* /*e*/) {
 
 void CardDeleteTimer(lv_timer_t* timer) {
     s_alarm_card_timer = nullptr;
-    if (s_alarm_card != nullptr) {
-        lv_obj_delete(s_alarm_card);
-        s_alarm_card = nullptr;
-    }
+    HideCardNow();
     lv_timer_delete(timer);
 }
 
@@ -139,36 +144,84 @@ void ShowCardAsync(void* arg) {
     if (text == nullptr) {
         return;
     }
-    if (s_alarm_card != nullptr) {
-        lv_obj_delete(s_alarm_card);
-        s_alarm_card = nullptr;
-    }
-    if (s_alarm_card_timer != nullptr) {
-        lv_timer_delete(s_alarm_card_timer);
-        s_alarm_card_timer = nullptr;
-    }
+    HideCardNow();
     lv_obj_t* top = lv_layer_top();
     if (top == nullptr) {
         delete text;
         return;
     }
-    lv_obj_t* card = lv_obj_create(top);
+
+    // 1) 半透明遮罩：先压暗整屏，让提醒有"弹出来"的层次
+    lv_obj_t* overlay = lv_obj_create(top);
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_50, LV_PART_MAIN);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(overlay, OnCardClicked, LV_EVENT_CLICKED, nullptr);
+    lv_obj_clear_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 2) 白色圆角卡片，竖向排布
+    lv_obj_t* card = lv_obj_create(overlay);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(card, 520, 180);
+    lv_obj_set_size(card, 560, LV_SIZE_CONTENT);
     lv_obj_center(card);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x1F2937), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(card, 24, LV_PART_MAIN);
-    lv_obj_set_style_border_width(card, 3, LV_PART_MAIN);
-    lv_obj_set_style_border_color(card, lv_color_hex(0xF59E0B), LV_PART_MAIN);
-    lv_obj_t* lbl = lv_label_create(card);
-    lv_label_set_text(lbl, text->c_str());
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_set_style_text_font(lbl, &font_puhui_30_4, LV_PART_MAIN);
-    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_center(lbl);
+    lv_obj_set_style_radius(card, 36, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 32, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(card, 40, LV_PART_MAIN);
+    lv_obj_set_style_shadow_color(card, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(card, LV_OPA_30, LV_PART_MAIN);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(card, OnCardClicked, LV_EVENT_CLICKED, nullptr);
+
+    // 3) 橙色圆形图标
+    lv_obj_t* badge = lv_obj_create(card);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(badge, 96, 96);
+    lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(badge, lv_color_hex(0xF59E0B), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(badge, 0, LV_PART_MAIN);
+    lv_obj_t* icon = lv_label_create(badge);
+    lv_label_set_text(icon, FONT_AWESOME_ALARM_CLOCK);
+    lv_obj_set_style_text_font(icon, &font_awesome_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(icon, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_center(icon);
+
+    // 4) 标题：闹钟提醒 + 当前时间
+    int hour = 0;
+    int minute = 0;
+    HmFromEpoch(static_cast<int64_t>(time(nullptr)), &hour, &minute);
+    char title_buf[32];
+    std::snprintf(title_buf, sizeof(title_buf), "闹钟提醒  %02d:%02d", hour, minute);
+    lv_obj_t* title = lv_label_create(card);
+    lv_label_set_text(title, title_buf);
+    lv_obj_set_style_text_font(title, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(0x6B7280), LV_PART_MAIN);
+
+    // 5) 内容
+    lv_obj_t* msg = lv_label_create(card);
+    lv_label_set_text(msg, text->c_str());
+    lv_obj_set_width(msg, 480);
+    lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(msg, &font_puhui_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(msg, lv_color_hex(0x111827), LV_PART_MAIN);
+
+    // 6) 操作提示
+    lv_obj_t* hint = lv_label_create(card);
+    lv_label_set_text(hint, "轻点关闭");
+    lv_obj_set_style_text_font(hint, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x9CA3AF), LV_PART_MAIN);
+
+    s_alarm_overlay = overlay;
     s_alarm_card = card;
     s_alarm_card_timer = lv_timer_create(CardDeleteTimer, 15000, nullptr);
     lv_timer_set_repeat_count(s_alarm_card_timer, 1);
@@ -235,12 +288,21 @@ void AlarmService::StartTimeSync() {
     }
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
     cfg.start = true;
+    cfg.sync_cb = [](struct timeval* tv) {
+        time_t now = static_cast<time_t>(tv->tv_sec);
+        struct tm tm_local = {};
+        localtime_r(&now, &tm_local);
+        char buf[40];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_local);
+        ESP_LOGI(TAG, "SNTP synced, local time = %s", buf);
+    };
     esp_err_t err = esp_netif_sntp_init(&cfg);
     if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
         sntp_started_ = true;
         ESP_LOGI(TAG, "SNTP started (ntp.aliyun.com)");
     } else {
-        ESP_LOGW(TAG, "SNTP init failed: %s", esp_err_to_name(err));
+        // 开机阶段 WiFi 可能还没连上，初始化会失败；不要放弃，过一会儿在 Tick 里重试
+        ESP_LOGW(TAG, "SNTP init failed: %s (will retry)", esp_err_to_name(err));
     }
 }
 
@@ -482,6 +544,16 @@ std::string AlarmService::Describe() const {
 }
 
 void AlarmService::Tick() {
+    // 还没对时：每 30 秒重试一次 SNTP（开机时 WiFi 往往还没连上，一次性初始化会失败）
+    if (!TimeSynced()) {
+        static int64_t last_retry_ms = 0;
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (now_ms - last_retry_ms > 30000) {
+            last_retry_ms = now_ms;
+            StartTimeSync();
+        }
+        return;
+    }
     if (alarms_.empty()) {
         return;
     }
