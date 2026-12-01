@@ -1,6 +1,7 @@
 #include "math_client.h"
 
 #include <algorithm>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
@@ -212,7 +213,7 @@ void ApplyTaskJson(const cJSON* root, MathTask& out) {
 // 本地历史缓存：后端只回当天数据时，历史题目从 NVS 里补。
 constexpr const char* kCacheNs = "math_cache";
 constexpr const char* kCacheKey = "tasks";
-constexpr size_t kMaxCachedTasks = 60;
+constexpr size_t kMaxCachedTasks = 12;
 
 void LoadCache(std::vector<MathTask>& out) {
     Settings settings(kCacheNs, false);
@@ -256,8 +257,14 @@ void SaveCache(const std::vector<MathTask>& tasks) {
     if (raw == nullptr) {
         return;
     }
-    Settings settings(kCacheNs, true);
-    settings.SetString(kCacheKey, raw);
+    // nvs_set_str 单条上限约 4000 字节，超了就宁可不写。
+    if (std::strlen(raw) < 3800) {
+        Settings settings(kCacheNs, true);
+        settings.SetString(kCacheKey, raw);
+    } else {
+        ESP_LOGW(TAG, "math cache too large (%u bytes), skip",
+                 static_cast<unsigned>(std::strlen(raw)));
+    }
     cJSON_free(raw);
 }
 
