@@ -1277,8 +1277,11 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         }
         s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
         if (!s_user_pending.exchange(true, std::memory_order_acq_rel)) {
+            // 这里不能带 reset_user：转写常常比 speech_stopped 先到，重置指针
+            // 会让后面的转写再建一条，屏幕上就是同一句出现两次。
+            // 只有“用户按打断”才需要封口（见 Interrupt）。
             post_ui(session, State::Answering, "思考中…", BubbleRole::User,
-                    nullptr, false, false, false, true);
+                    nullptr, false, false, false, false);
             post_ui(session, State::Answering, "思考中…", BubbleRole::User, "…");
         }
         s_user_pending_ms.store(now_ms(), std::memory_order_release);
