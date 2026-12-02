@@ -48,7 +48,10 @@ size_t s_confirm_index = 0;
 bool s_confirm_target = false;
 // 后台自动刷新：进页面就先刷，之后每 30 秒静默刷一次。
 lv_timer_t* s_refresh_timer = nullptr;
-constexpr uint32_t kAutoRefreshMs = 30000;
+// 加载看门狗：卡住就放开 busy 并提示，别一直停在「加载打卡任务...」
+lv_timer_t* s_watch_timer = nullptr;
+uint32_t s_fetch_start_ms = 0;
+constexpr uint32_t kAutoRefreshMs = 60000;
 
 Filter s_filter = Filter::Pending;
 
@@ -79,6 +82,7 @@ std::atomic<uint32_t> s_session{0};
 
 void BuildRows();
 void StartFetch();
+void OnFetchWatch(lv_timer_t* timer);
 void StartCheck(size_t index, bool done);
 
 void OnToggleClicked(lv_event_t* event);
@@ -188,7 +192,7 @@ void BuildRows() {
         ++shown;
         lv_obj_t* card = lv_obj_create(s_ui.list);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 648, 96);
+        lv_obj_set_size(card, 616, 92);
         lv_obj_set_style_bg_color(
             card, lv_color_hex(task.done ? kColorCardDone : kColorCard),
             LV_PART_MAIN);
@@ -205,7 +209,7 @@ void BuildRows() {
         // 小方块勾选框：完成后打对勾。
         lv_obj_t* box = lv_button_create(card);
         lv_obj_remove_style_all(box);
-        lv_obj_set_pos(box, 26, 28);
+        lv_obj_set_pos(box, 22, 26);
         lv_obj_set_size(box, 40, 40);
         lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
         lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
@@ -225,8 +229,8 @@ void BuildRows() {
         lv_obj_t* text = lv_label_create(card);
         lv_label_set_text(text, task.text.c_str());
         lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(text, 84, 32);
-        lv_obj_set_size(text, 500, 32);
+        lv_obj_set_pos(text, 78, 30);
+        lv_obj_set_size(text, 440, 32);
         lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
             text, lv_color_hex(task.done ? kColorSubtle : kColorText),
@@ -239,7 +243,7 @@ void BuildRows() {
             lv_obj_set_style_text_font(tag, &font_puhui_20_4, LV_PART_MAIN);
             lv_obj_set_style_text_color(tag, lv_color_hex(kColorDone),
                                         LV_PART_MAIN);
-            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -24, 0);
+            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -18, 0);
             lv_obj_remove_flag(tag, LV_OBJ_FLAG_CLICKABLE);
         }
     }
@@ -277,10 +281,31 @@ void PostFetch(FetchResult* result) {
     }
 }
 
-void StartFetch() {
-    if (s_busy.exchange(true)) {
+void OnFetchWatch(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed) ||
+        !s_busy.load(std::memory_order_relaxed)) {
         return;
     }
+    const uint32_t elapsed = lv_tick_elaps(s_fetch_start_ms);
+    if (elapsed > 12000) {
+        ESP_LOGW(TAG, "checkin fetch watchdog release (%ums)", elapsed);
+        s_busy.store(false, std::memory_order_release);
+        SetStatus(I18n::T("网络有点慢，点刷新重试"));
+    } else if (elapsed > 6000) {
+        SetStatus(I18n::T("网络有点慢，正在重试…"));
+    }
+}
+
+void StartFetch() {
+    if (s_busy.exchange(true)) {
+        if (lv_tick_elaps(s_fetch_start_ms) < 12000) {
+            return;
+        }
+        ESP_LOGW(TAG, "checkin fetch stuck >12s, retry anyway");
+        s_busy.store(false, std::memory_order_release);
+        s_busy.store(true, std::memory_order_release);
+    }
+    s_fetch_start_ms = lv_tick_get();
     if (s_tasks.empty()) {
         SetStatus(I18n::T("加载打卡任务..."));
     }
@@ -624,7 +649,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
+    lv_obj_set_pos(title, 96, 22);
     screen_make_input_passive(title);
 
     s_ui.period = lv_label_create(screen);
@@ -636,13 +661,13 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.period, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.period, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_align(s_ui.period, LV_ALIGN_TOP_MID, 0, 72);
     screen_make_input_passive(s_ui.period);
 
     lv_obj_t* refresh = lv_button_create(screen);
     lv_obj_remove_style_all(refresh);
-    lv_obj_set_size(refresh, 108, 56);
-    lv_obj_set_pos(refresh, 592, 26);
+    lv_obj_set_size(refresh, 104, 52);
+    lv_obj_set_pos(refresh, 596, 22);
     lv_obj_set_style_bg_color(refresh, lv_color_hex(0x1E2A45), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(refresh, 16, LV_PART_MAIN);
@@ -661,8 +686,8 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 20, 100);
-    lv_obj_set_size(s_ui.list, 680, 500);
+    lv_obj_set_pos(s_ui.list, 52, 106);
+    lv_obj_set_size(s_ui.list, 616, 452);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
@@ -671,23 +696,23 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
     // 底部右侧：待完成 / 已完成 筛选，默认待完成。
-    s_ui.pending_btn = MakeFilterButton(screen, 392, 640, 140, 56,
+    s_ui.pending_btn = MakeFilterButton(screen, 30, 638, 150, 56,
                                         I18n::T("待完成"),
                                         OnPendingFilterClicked);
-    s_ui.done_btn = MakeFilterButton(screen, 546, 640, 140, 56,
+    s_ui.done_btn = MakeFilterButton(screen, 196, 638, 150, 56,
                                      I18n::T("已完成"), OnDoneFilterClicked);
     UpdateFilterButtons();
 
     s_ui.status = lv_label_create(screen);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_width(s_ui.status, 330);
+    lv_obj_set_width(s_ui.status, 300);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.status, lv_color_hex(kColorSubtle),
                                 LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_LEFT,
+    lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_RIGHT,
                                 LV_PART_MAIN);
-    lv_obj_set_pos(s_ui.status, 30, 652);
+    lv_obj_set_pos(s_ui.status, 390, 652);
     screen_make_input_passive(s_ui.status);
 
     lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
@@ -710,6 +735,9 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         // 进来先刷一次，之后每 30 秒静默刷新，别等用户盯着页面自己刷。
         StartFetch();
         StartRefreshTimer();
+        if (s_watch_timer == nullptr) {
+            s_watch_timer = lv_timer_create(OnFetchWatch, 1000, nullptr);
+        }
     } else {
         ESP_LOGI(TAG, "unload: checkin_screen");
         s_active.store(false, std::memory_order_release);

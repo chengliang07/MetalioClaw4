@@ -96,6 +96,7 @@ void ShowList();
 void RefreshDetailText();
 void ApplyPhase(Phase phase);
 void StartFetch();
+void StartHistoryFetch();
 void OnFetchWatch(lv_timer_t* timer);
 void StartRecording();
 void StopRecording();
@@ -411,6 +412,8 @@ void PostFetch(FetchResult* result) {
                 SetListStatus(s_tasks.empty()
                                   ? I18n::T("今天还没有数学讲题任务")
                                   : "");
+                // 主列表已经出图，历史随后台请求补进来。
+                StartHistoryFetch();
             },
             result) != LV_RESULT_OK) {
         s_fetch_busy.store(false, std::memory_order_release);
@@ -432,6 +435,53 @@ void OnFetchWatch(lv_timer_t* /*timer*/) {
         SetListStatus(I18n::T("网络有点慢，点刷新重试"));
     } else if (elapsed > 8000) {
         SetListStatus(I18n::T("网络有点慢，正在重试…"));
+    }
+}
+
+struct HistoryResult {
+    uint32_t session = 0;
+    bool ok = false;
+    std::vector<MathTask> tasks;
+};
+
+void PostHistory(HistoryResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<HistoryResult> resolved(
+                    static_cast<HistoryResult*>(data));
+                if (resolved->session !=
+                    s_session.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (!resolved->ok || resolved->tasks.empty()) {
+                    return;
+                }
+                s_tasks = std::move(resolved->tasks);
+                SortTasks();
+                BuildList();
+                if (!s_tasks.empty()) {
+                    SetListStatus("");
+                }
+            },
+            result) != LV_RESULT_OK) {
+        delete result;
+    }
+}
+
+// 历史在后台补，主列表不等它，进页面才快。
+void StartHistoryFetch() {
+    auto* context = new HistoryResult{};
+    context->session = s_session.load(std::memory_order_relaxed);
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<HistoryResult*>(arg);
+                std::string error;
+                result->ok = MathClient::FetchHistory(result->tasks, error);
+                PostHistory(result);
+                vTaskDelete(nullptr);
+            },
+            "math_history", 8192, context, 2, nullptr) != pdPASS) {
+        delete context;
     }
 }
 

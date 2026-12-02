@@ -182,6 +182,8 @@ PetMood s_pending_reaction = PetMood::Idle;
 std::string s_status_text;
 bool s_bubble_reply = false;
 uint32_t s_reply_until_ms = 0;
+// 一丢说完话的时刻：之后如果一直没人接话，就回到唤醒提示。
+uint32_t s_speak_end_ms = 0;
 
 
 // 语音对话：与聊天页/数字人页共用 Application 的唤醒词、协议与 TTS 播放链路，
@@ -759,6 +761,9 @@ void RefreshVoiceUi() {
         s_has_transient = false;
     }
     ApplyFace(VoiceMood());
+    if (prev == kDeviceStateSpeaking && state != kDeviceStateSpeaking) {
+        s_speak_end_ms = lv_tick_get();
+    }
     if (prev == kDeviceStateSpeaking && state != kDeviceStateSpeaking &&
         s_has_pending_reaction) {
         // 回答说完了，按回答内容做一个 3 秒左右的表情反应。
@@ -834,6 +839,12 @@ void UpdateBubble() {
         return;
     }
     if (s_voice_state == kDeviceStateListening) {
+        // 它刚说完话、正等学生接话：安静 2.5 秒还没动静就回到唤醒提示，
+        // 避免一直停在「我在听，请说」。
+        if (s_speak_end_ms != 0 && lv_tick_elaps(s_speak_end_ms) > 2500) {
+            SetSubtitle(I18n::T("说「你好一丢」唤醒我"), kColorSubtle);
+            return;
+        }
         SetSubtitle(I18n::T("我在听，请说"), kColorSubtle);
         return;
     }
@@ -1759,26 +1770,6 @@ void PostRequestResult(RequestResult* result) {
     }
 }
 
-// 进宠物页时顺手把数学丢的列表预热到本地缓存，点进去就能直接看到。
-uint32_t s_last_math_prefetch_ms = 0;
-
-void PrefetchMathTasks() {
-    if (lv_tick_elaps(s_last_math_prefetch_ms) < 120000) {
-        return;
-    }
-    s_last_math_prefetch_ms = lv_tick_get();
-    if (xTaskCreate(
-            [](void* /*arg*/) {
-                std::vector<MathTask> tasks;
-                std::string error;
-                MathClient::Fetch(MathClient::Today(), tasks, error);
-                vTaskDelete(nullptr);
-            },
-            "math_prefetch", 8192, nullptr, 2, nullptr) != pdPASS) {
-        ESP_LOGW(TAG, "math prefetch task failed");
-    }
-}
-
 void StartWorker(RequestKind kind) {
     auto* context = new RequestResult{};
     context->kind = kind;
@@ -1956,8 +1947,6 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         if (s_menu_wanted && s_ui.menu == nullptr) {
             BuildMenu();
         }
-        // 预热数学丢列表，点进去不用等网络。
-        PrefetchMathTasks();
         // 放在 SetState 之后：语音提示会覆盖掉“加载中”等旧状态文案。
         StartVoiceUi();
     } else {

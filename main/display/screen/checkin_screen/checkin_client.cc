@@ -18,7 +18,7 @@ constexpr const char* TAG = "CheckinClient";
 constexpr const char* kSettingsNs = "podcast";
 constexpr const char* kKeyDeviceToken = "device_token";
 constexpr const char* kApiBase = "https://www.yi-edu.com";
-constexpr int kHttpTimeoutMs = 20000;
+constexpr int kHttpTimeoutMs = 8000;
 
 std::mutex s_http_mutex;
 
