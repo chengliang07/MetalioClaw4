@@ -157,6 +157,8 @@ lv_obj_t* s_user_row = nullptr;
 std::atomic<uint32_t> s_turn_seq{0};
 // 本句是否已经由 speech_started 分配过 turn id（speech_stopped 只做兜底）
 std::atomic<bool> s_turn_started{false};
+// 本次 WS 连上的时间，用于判断断线时连接存活了多久
+std::atomic<uint32_t> s_ws_connected_ms{0};
 // UI 线程：上一次用户气泡更新的时间，用于把“同一句被拆成两轮”并回一条
 uint32_t s_last_user_update_ms = 0;
 // 自动打招呼实测会卡住首轮（模型空回答），先关掉
@@ -1591,13 +1593,21 @@ bool connect_websocket(uint32_t session, std::string& error) {
         if (binary) handle_binary_audio(data, len, session);
         else handle_json(data, len, session);
     });
+    s_ws_connected_ms.store(now_ms(), std::memory_order_release);
     ws->OnDisconnected([]() {
+        // 断线时间点很关键：连续说很久才断，通常是服务端（Edge Function
+        // 有最大执行时长）主动断的，不是网络抖动。
+        const uint32_t age =
+            now_ms() - s_ws_connected_ms.load(std::memory_order_acquire);
+        ESP_LOGW(TAG, "ws disconnected after %u ms (uptime %u ms)", (unsigned)age,
+                 (unsigned)now_ms());
         s_ws_ready.store(false, std::memory_order_release);
         if (!s_user_exit.load(std::memory_order_acquire)) {
             s_reconnect_requested.store(true, std::memory_order_release);
         }
     });
     ws->OnError([session](int code) {
+        ESP_LOGW(TAG, "ws error code=%d", code);
         char message[128];
         std::snprintf(message, sizeof(message), "WebSocket 错误：%d", code);
         post_ui(session, State::Error, message, BubbleRole::Assistant, nullptr);
