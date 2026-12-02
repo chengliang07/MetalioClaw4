@@ -849,6 +849,8 @@ void OnRefreshClicked(lv_event_t* /*event*/) {
 }
 
 void OnBackClicked(lv_event_t* /*event*/) {
+    ESP_LOGI(TAG, "back: return_screen=%p phase=%d",
+             static_cast<void*>(s_return_screen), static_cast<int>(s_phase));
     if (s_phase != Phase::List && s_ui.detail_page != nullptr &&
         !lv_obj_has_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN)) {
         s_stop_recording.store(true, std::memory_order_release);

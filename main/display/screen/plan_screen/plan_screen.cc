@@ -153,7 +153,7 @@ void BuildList() {
         const PlanTask& task = s_tasks[i];
         lv_obj_t* card = lv_button_create(s_ui.list);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 588, 92);
+        lv_obj_set_size(card, 616, 88);
         lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF),
@@ -170,7 +170,7 @@ void BuildList() {
 
         lv_obj_t* circle = lv_button_create(card);
         lv_obj_remove_style_all(circle);
-        lv_obj_set_pos(circle, 18, 20);
+        lv_obj_set_pos(circle, 20, 18);
         lv_obj_set_size(circle, 52, 52);
         lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
         lv_obj_set_style_border_width(circle, 2, LV_PART_MAIN);
@@ -188,8 +188,8 @@ void BuildList() {
         lv_obj_t* text = lv_label_create(card);
         lv_label_set_text(text, task.text.c_str());
         lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(text, 90, 30);
-        lv_obj_set_size(text, 440, 32);
+        lv_obj_set_pos(text, 88, 28);
+        lv_obj_set_size(text, 450, 32);
         lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
             text, lv_color_hex(task.done ? kColorSubtle : kColorText),
@@ -198,8 +198,8 @@ void BuildList() {
 
         lv_obj_t* del = lv_button_create(card);
         lv_obj_remove_style_all(del);
-        lv_obj_set_pos(del, 570, 22);
-        lv_obj_set_size(del, 52, 52);
+        lv_obj_set_pos(del, 552, 20);
+        lv_obj_set_size(del, 48, 48);
         lv_obj_set_style_radius(del, 14, LV_PART_MAIN);
         lv_obj_set_style_bg_color(del, lv_color_hex(0x334155), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(del, LV_OPA_COVER, LV_PART_MAIN);
@@ -731,7 +731,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     s_return_screen = return_screen;
     s_period = "day";
 
-    lv_obj_t* back = MakeButton(screen, 16, 20, 72, 72, "", 0x1E2A45,
+    lv_obj_t* back = MakeButton(screen, 20, 18, 64, 64, "", 0x1E2A45,
                                 OnBackClicked);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -745,35 +745,41 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_set_pos(title, 100, 34);
     screen_make_input_passive(title);
 
-    s_ui.day_btn = MakeButton(screen, 452, 26, 96, 56, I18n::T("今日"),
+    s_ui.day_btn = MakeButton(screen, 448, 26, 104, 52, I18n::T("今日"),
                               kColorAccent, OnDayClicked);
-    s_ui.week_btn = MakeButton(screen, 560, 26, 96, 56, I18n::T("本周"),
+    s_ui.week_btn = MakeButton(screen, 564, 26, 104, 52, I18n::T("本周"),
                                0x1E2A45, OnWeekClicked);
+    lv_obj_set_style_radius(s_ui.day_btn, 26, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ui.week_btn, 26, LV_PART_MAIN);
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 46, 96);
-    lv_obj_set_size(s_ui.list, 628, 470);
+    lv_obj_set_pos(s_ui.list, 52, 104);
+    lv_obj_set_size(s_ui.list, 616, 428);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_pad_row(s_ui.list, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
     lv_obj_set_flex_flow(s_ui.list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scrollbar_mode(s_ui.list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
     // 底部两个入口：对一丢说 / 文字输入（不再走页面内录音上传）
-    MakeButton(screen, 44, 588, 300, 92, I18n::T("对一丢说"), kColorAccent,
-               OnSayClicked);
-    MakeButton(screen, 376, 588, 300, 92, I18n::T("文字输入"), 0x334155,
-               OnTypeClicked);
+    lv_obj_t* say = MakeButton(screen, 52, 560, 300, 88,
+                               I18n::T("对一丢说"), kColorAccent,
+                               OnSayClicked);
+    lv_obj_set_style_radius(say, 26, LV_PART_MAIN);
+    lv_obj_t* type = MakeButton(screen, 368, 560, 300, 88,
+                                I18n::T("文字输入"), 0x334155,
+                                OnTypeClicked);
+    lv_obj_set_style_radius(type, 26, LV_PART_MAIN);
 
     s_ui.status = lv_label_create(screen);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_width(s_ui.status, 660);
-    lv_obj_set_pos(s_ui.status, 30, 692);
+    lv_obj_set_width(s_ui.status, 616);
+    lv_obj_set_pos(s_ui.status, 52, 664);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.status, lv_color_hex(kColorSubtle),

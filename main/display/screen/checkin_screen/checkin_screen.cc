@@ -451,13 +451,13 @@ void ShowConfirm(size_t index, bool target_done) {
 
     lv_obj_t* card = lv_obj_create(overlay);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 560, 260);
+    lv_obj_set_size(card, 520, 240);
     lv_obj_center(card);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x15203A), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(card, LV_OPA_90, LV_PART_MAIN);
-    lv_obj_set_style_radius(card, 24, LV_PART_MAIN);
-    lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
-    lv_obj_set_style_border_color(card, lv_color_hex(kColorAccent),
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x1B2439), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 30, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x2C3A55),
                                   LV_PART_MAIN);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -465,22 +465,22 @@ void ShowConfirm(size_t index, bool target_done) {
     lv_label_set_text(text,
                       target_done ? I18n::T("确认此项打卡已经完成吗？")
                                   : I18n::T("确认改回待完成吗？"));
-    lv_obj_set_width(text, 480);
+    lv_obj_set_width(text, 440);
     lv_label_set_long_mode(text, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_font(text, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(text, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align(text, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_align(text, LV_ALIGN_TOP_MID, 0, 44);
     screen_make_input_passive(text);
 
     lv_obj_t* cancel = lv_button_create(card);
     lv_obj_remove_style_all(cancel);
-    lv_obj_set_size(cancel, 200, 72);
-    lv_obj_set_pos(cancel, 40, 164);
+    lv_obj_set_size(cancel, 200, 64);
+    lv_obj_set_pos(cancel, 36, 148);
     lv_obj_set_style_bg_color(cancel, lv_color_hex(0x334155), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(cancel, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(cancel, 18, LV_PART_MAIN);
+    lv_obj_set_style_radius(cancel, 32, LV_PART_MAIN);
     lv_obj_add_event_cb(cancel, OnConfirmCancel, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* cancel_label = lv_label_create(cancel);
     lv_label_set_text(cancel_label, I18n::T("取消"));
@@ -491,11 +491,11 @@ void ShowConfirm(size_t index, bool target_done) {
 
     lv_obj_t* ok = lv_button_create(card);
     lv_obj_remove_style_all(ok);
-    lv_obj_set_size(ok, 200, 72);
-    lv_obj_set_pos(ok, 320, 164);
+    lv_obj_set_size(ok, 200, 64);
+    lv_obj_set_pos(ok, 284, 148);
     lv_obj_set_style_bg_color(ok, lv_color_hex(kColorAccent), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ok, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(ok, 18, LV_PART_MAIN);
+    lv_obj_set_style_radius(ok, 32, LV_PART_MAIN);
     lv_obj_add_event_cb(ok, OnConfirmOk, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* ok_label = lv_label_create(ok);
     lv_label_set_text(ok_label, I18n::T("确认"));
@@ -637,7 +637,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     s_ui.screen = screen;
     s_return_screen = return_screen;
 
-    lv_obj_t* back = MakeHeaderButton(screen, 16, 20, 72, 72);
+    lv_obj_t* back = MakeHeaderButton(screen, 20, 18, 64, 64);
     lv_obj_add_event_cb(back, OnBackClicked, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* back_icon = lv_image_create(back);
     lv_image_set_src(back_icon, "A:ic_app_back.spng");
@@ -649,7 +649,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 96, 22);
+    lv_obj_set_pos(title, 100, 34);
     screen_make_input_passive(title);
 
     s_ui.period = lv_label_create(screen);
@@ -667,7 +667,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_t* refresh = lv_button_create(screen);
     lv_obj_remove_style_all(refresh);
     lv_obj_set_size(refresh, 104, 52);
-    lv_obj_set_pos(refresh, 596, 22);
+    lv_obj_set_pos(refresh, 596, 24);
     lv_obj_set_style_bg_color(refresh, lv_color_hex(0x1E2A45), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(refresh, 16, LV_PART_MAIN);
@@ -696,10 +696,10 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
     // 底部右侧：待完成 / 已完成 筛选，默认待完成。
-    s_ui.pending_btn = MakeFilterButton(screen, 30, 638, 150, 56,
+    s_ui.pending_btn = MakeFilterButton(screen, 28, 626, 176, 68,
                                         I18n::T("待完成"),
                                         OnPendingFilterClicked);
-    s_ui.done_btn = MakeFilterButton(screen, 196, 638, 150, 56,
+    s_ui.done_btn = MakeFilterButton(screen, 216, 626, 176, 68,
                                      I18n::T("已完成"), OnDoneFilterClicked);
     UpdateFilterButtons();
 
@@ -712,7 +712,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_RIGHT,
                                 LV_PART_MAIN);
-    lv_obj_set_pos(s_ui.status, 390, 652);
+    lv_obj_set_pos(s_ui.status, 400, 646);
     screen_make_input_passive(s_ui.status);
 
     lv_obj_add_event_cb(screen, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
