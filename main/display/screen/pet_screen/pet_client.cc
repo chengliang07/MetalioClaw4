@@ -19,7 +19,7 @@ constexpr const char* TAG = "PetClient";
 constexpr const char* kSettingsNs = "podcast";
 constexpr const char* kKeyDeviceToken = "device_token";
 constexpr const char* kApiBase = "https://www.yi-edu.com";
-constexpr int kHttpTimeoutMs = 15000;
+constexpr int kHttpTimeoutMs = 8000;
 
 std::mutex s_http_mutex;
 

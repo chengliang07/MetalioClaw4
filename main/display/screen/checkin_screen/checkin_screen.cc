@@ -48,7 +48,10 @@ size_t s_confirm_index = 0;
 bool s_confirm_target = false;
 // 后台自动刷新：进页面就先刷，之后每 30 秒静默刷一次。
 lv_timer_t* s_refresh_timer = nullptr;
-constexpr uint32_t kAutoRefreshMs = 30000;
+// 加载看门狗：卡住就放开 busy 并提示，别一直停在「加载打卡任务...」
+lv_timer_t* s_watch_timer = nullptr;
+uint32_t s_fetch_start_ms = 0;
+constexpr uint32_t kAutoRefreshMs = 60000;
 
 Filter s_filter = Filter::Pending;
 
@@ -79,6 +82,7 @@ std::atomic<uint32_t> s_session{0};
 
 void BuildRows();
 void StartFetch();
+void OnFetchWatch(lv_timer_t* timer);
 void StartCheck(size_t index, bool done);
 
 void OnToggleClicked(lv_event_t* event);
@@ -277,10 +281,31 @@ void PostFetch(FetchResult* result) {
     }
 }
 
-void StartFetch() {
-    if (s_busy.exchange(true)) {
+void OnFetchWatch(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed) ||
+        !s_busy.load(std::memory_order_relaxed)) {
         return;
     }
+    const uint32_t elapsed = lv_tick_elaps(s_fetch_start_ms);
+    if (elapsed > 12000) {
+        ESP_LOGW(TAG, "checkin fetch watchdog release (%ums)", elapsed);
+        s_busy.store(false, std::memory_order_release);
+        SetStatus(I18n::T("网络有点慢，点刷新重试"));
+    } else if (elapsed > 6000) {
+        SetStatus(I18n::T("网络有点慢，正在重试…"));
+    }
+}
+
+void StartFetch() {
+    if (s_busy.exchange(true)) {
+        if (lv_tick_elaps(s_fetch_start_ms) < 12000) {
+            return;
+        }
+        ESP_LOGW(TAG, "checkin fetch stuck >12s, retry anyway");
+        s_busy.store(false, std::memory_order_release);
+        s_busy.store(true, std::memory_order_release);
+    }
+    s_fetch_start_ms = lv_tick_get();
     if (s_tasks.empty()) {
         SetStatus(I18n::T("加载打卡任务..."));
     }
@@ -710,6 +735,9 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         // 进来先刷一次，之后每 30 秒静默刷新，别等用户盯着页面自己刷。
         StartFetch();
         StartRefreshTimer();
+        if (s_watch_timer == nullptr) {
+            s_watch_timer = lv_timer_create(OnFetchWatch, 1000, nullptr);
+        }
     } else {
         ESP_LOGI(TAG, "unload: checkin_screen");
         s_active.store(false, std::memory_order_release);
