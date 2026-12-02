@@ -604,6 +604,19 @@ bool post_ui(uint32_t session, State state, const char* status,
                          (unsigned)s_answer.size());
                 return;
             }
+            // reset_user：显式封口上一条用户气泡（气泡留在屏幕上，只清指针）。
+            // 只有“用户按打断”会用，保证打断之后说的话一定另起一条，
+            // 而不是回填到被打断的那条里。
+            if (item->reset_user && item->role == BubbleRole::User) {
+                s_user_text_label = nullptr;
+                s_user_text_bubble = nullptr;
+                s_user_row = nullptr;
+                s_last_user_update_ms = 0;
+                {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    s_user_text.clear();
+                }
+            }
             // 用户气泡按 turn id 管理：同一轮只更新，不同轮才新建。
             // 不再依赖“清指针 / 布尔标记”，VAD 抖动和异步乱序都不会多出气泡。
             if (item->role == BubbleRole::User) {
@@ -2291,7 +2304,10 @@ void OralScreen::Interrupt() {
     // 立刻占一个用户气泡：屏幕马上有反馈，不用等模型 VAD + 转写。
     s_user_pending.store(true, std::memory_order_release);
     s_user_pending_ms.store(now_ms(), std::memory_order_release);
-    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::User, "…");
+    // reset_user=true：先把被打断的那条封口，再建新占位 —— 打断后说的话
+    // 必须另起一条气泡，绝不能改写上一条。
+    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::User, "…",
+            false, false, false, true);
     s_generation.fetch_add(1, std::memory_order_acq_rel);
     s_response_done_pending.store(false, std::memory_order_release);
     s_end_after_playback.store(false, std::memory_order_release);
