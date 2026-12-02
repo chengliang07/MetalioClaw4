@@ -797,27 +797,11 @@ void BeginPlayAt(size_t index) {
             [](void* arg) {
                 auto* result = static_cast<ResolveResult*>(arg);
                 std::string error;
-                const std::string cached =
-                    FindCachedAudio(result->podcast_id);
                 if (result->session != CurrentSession() ||
                     result->request_generation !=
                         s_request_generation.load(
                             std::memory_order_relaxed)) {
                     result->error = "播放请求已取消";
-                } else if (!cached.empty()) {
-                    ESP_LOGI(TAG, "[timing] play local id=%s dt=%dms",
-                             result->podcast_id.c_str(),
-                             static_cast<int>((esp_timer_get_time() -
-                                               result->click_us) /
-                                              1000));
-                    if (!PodcastPlayer::PlayPrepared(cached, error,
-                                                     result->click_us)) {
-                        PodcastPlayer::Stop();
-                        if (!PodcastPlayer::Start(cached, error,
-                                                  result->click_us)) {
-                            result->error = error;
-                        }
-                    }
                 } else {
                     const PodcastPlayInfo play =
                         PodcastClient::ResolvePlayUrl(result->podcast_id,
@@ -957,10 +941,6 @@ void PrefetchFirstPlayUrlWorker(void* data) {
                 s_prefetch_generation.load(std::memory_order_acquire) ||
             !IsCurrentSession(session)) {
             break;
-        }
-        const std::string cached = FindCachedAudio(arg->ids[i]);
-        if (!cached.empty()) {
-            continue;
         }
         std::string error;
         const PodcastPlayInfo play =
