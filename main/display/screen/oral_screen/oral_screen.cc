@@ -157,6 +157,8 @@ lv_obj_t* s_user_row = nullptr;
 std::atomic<uint32_t> s_turn_seq{0};
 // 本句是否已经由 speech_started 分配过 turn id（speech_stopped 只做兜底）
 std::atomic<bool> s_turn_started{false};
+// 本次 WS 连上的时间，用于判断断线时连接存活了多久
+std::atomic<uint32_t> s_ws_connected_ms{0};
 // UI 线程：上一次用户气泡更新的时间，用于把“同一句被拆成两轮”并回一条
 uint32_t s_last_user_update_ms = 0;
 // 自动打招呼实测会卡住首轮（模型空回答），先关掉
@@ -603,6 +605,19 @@ bool post_ui(uint32_t session, State state, const char* status,
                 ESP_LOGI(TAG, "assistant text final %u bytes",
                          (unsigned)s_answer.size());
                 return;
+            }
+            // reset_user：显式封口上一条用户气泡（气泡留在屏幕上，只清指针）。
+            // 只有“用户按打断”会用，保证打断之后说的话一定另起一条，
+            // 而不是回填到被打断的那条里。
+            if (item->reset_user && item->role == BubbleRole::User) {
+                s_user_text_label = nullptr;
+                s_user_text_bubble = nullptr;
+                s_user_row = nullptr;
+                s_last_user_update_ms = 0;
+                {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    s_user_text.clear();
+                }
             }
             // 用户气泡按 turn id 管理：同一轮只更新，不同轮才新建。
             // 不再依赖“清指针 / 布尔标记”，VAD 抖动和异步乱序都不会多出气泡。
@@ -1578,13 +1593,21 @@ bool connect_websocket(uint32_t session, std::string& error) {
         if (binary) handle_binary_audio(data, len, session);
         else handle_json(data, len, session);
     });
+    s_ws_connected_ms.store(now_ms(), std::memory_order_release);
     ws->OnDisconnected([]() {
+        // 断线时间点很关键：连续说很久才断，通常是服务端（Edge Function
+        // 有最大执行时长）主动断的，不是网络抖动。
+        const uint32_t age =
+            now_ms() - s_ws_connected_ms.load(std::memory_order_acquire);
+        ESP_LOGW(TAG, "ws disconnected after %u ms (uptime %u ms)", (unsigned)age,
+                 (unsigned)now_ms());
         s_ws_ready.store(false, std::memory_order_release);
         if (!s_user_exit.load(std::memory_order_acquire)) {
             s_reconnect_requested.store(true, std::memory_order_release);
         }
     });
     ws->OnError([session](int code) {
+        ESP_LOGW(TAG, "ws error code=%d", code);
         char message[128];
         std::snprintf(message, sizeof(message), "WebSocket 错误：%d", code);
         post_ui(session, State::Error, message, BubbleRole::Assistant, nullptr);
@@ -2291,7 +2314,10 @@ void OralScreen::Interrupt() {
     // 立刻占一个用户气泡：屏幕马上有反馈，不用等模型 VAD + 转写。
     s_user_pending.store(true, std::memory_order_release);
     s_user_pending_ms.store(now_ms(), std::memory_order_release);
-    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::User, "…");
+    // reset_user=true：先把被打断的那条封口，再建新占位 —— 打断后说的话
+    // 必须另起一条气泡，绝不能改写上一条。
+    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::User, "…",
+            false, false, false, true);
     s_generation.fetch_add(1, std::memory_order_acq_rel);
     s_response_done_pending.store(false, std::memory_order_release);
     s_end_after_playback.store(false, std::memory_order_release);
