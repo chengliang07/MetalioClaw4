@@ -28,4 +28,6 @@ public:
     static std::string Today();
     // 最近一次列表请求的调试摘要（HTTP 状态 + 响应片段），用于页面空列表时自证。
     static std::string LastDebug();
+    // 后台补历史（include_past / 回翻昨天），失败不影响主列表。
+    static bool FetchHistory(std::vector<MathTask>& tasks, std::string& error);
 };

@@ -360,52 +360,17 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
 
     std::vector<MathTask> cached;
     LoadCache(cached);
-    // 只发一次主请求：include_past=1 一次拿全；失败才退回按日期查。
-    // 之前 4 种口径依次试，进页面要等好几秒，这里砍掉。
-    std::string date_query;
-    if (!date.empty()) {
-        date_query = "&date=" + UrlEncode(date);
-    }
+
+    // 主查询只打一次：按当天查（后台最支持的形态），要快。
     int count = 0;
     std::string first_error;
-    count = fetchOnce("/api/device/v1/math/tasks?include_past=1" + date_query,
-                      first_error);
-    if (count <= 0) {
-        std::string second_error;
-        const int got = fetchOnce(
-            "/api/device/v1/math/tasks" +
-                (date.empty() ? std::string("?date=") + UrlEncode(date)
-                              : "?date=" + UrlEncode(date)),
-            second_error);
-        if (got > 0) {
-            count = got;
-        } else if (error.empty()) {
-            error = !second_error.empty() ? second_error : first_error;
-        }
+    std::string path = "/api/device/v1/math/tasks";
+    if (!date.empty()) {
+        path += "?date=" + UrlEncode(date);
     }
-
-    // 当天一条都没有：往回翻最近 3 天，把历史补进缓存（后端只按 date 过滤时尤其有用）。
-    if (count == 0 && cached.empty() && !date.empty()) {
-        const time_t now = time(nullptr);
-        for (int days = 1; days <= 1 && count == 0; ++days) {
-            const time_t back = now - static_cast<time_t>(days) * 86400;
-            struct tm tm_back = {};
-            if (localtime_r(&back, &tm_back) == nullptr) {
-                break;
-            }
-            char day_buf[16];
-            strftime(day_buf, sizeof(day_buf), "%Y-%m-%d", &tm_back);
-            const std::string path = "/api/device/v1/math/tasks?date=" +
-                                     UrlEncode(day_buf);
-            std::string back_error;
-            const int got = fetchOnce(path, back_error);
-            if (got > 0) {
-                count = got;
-                ESP_LOGI(TAG, "picked up %d historical math tasks from %s",
-                         got, day_buf);
-                break;
-            }
-        }
+    count = fetchOnce(path, first_error);
+    if (count < 0 && error.empty()) {
+        error = first_error;
     }
 
     {
@@ -415,6 +380,65 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         SaveCache(tasks);
     }
     ESP_LOGI(TAG, "fetched %d from server, %u total after merge", count,
+             static_cast<unsigned>(tasks.size()));
+    return true;
+}
+
+bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
+                               std::string& error) {
+    error.clear();
+    std::string token;
+    if (!LoadDeviceToken(token, error)) {
+        return false;
+    }
+    std::vector<MathTask> cached;
+    LoadCache(cached);
+
+    // 后台补历史：先试 include_past=1，再回翻昨天。
+    std::vector<MathTask> fetched;
+    auto pull = [&](const std::string& path) -> bool {
+        std::string body;
+        int status = 0;
+        if (!HttpRequest("GET", path, token, nullptr, "", body, status,
+                         error)) {
+            return false;
+        }
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            return false;
+        }
+        const cJSON* list = cJSON_GetObjectItem(root, "tasks");
+        if (!cJSON_IsArray(list)) {
+            list = cJSON_GetObjectItem(root, "data");
+        }
+        if (cJSON_IsArray(list)) {
+            const int n = cJSON_GetArraySize(list);
+            for (int i = 0; i < n; ++i) {
+                ParseTask(cJSON_GetArrayItem(list, i), fetched);
+            }
+        }
+        cJSON_Delete(root);
+        return !fetched.empty();
+    };
+
+    if (!pull("/api/device/v1/math/tasks?include_past=1")) {
+        const time_t now = time(nullptr);
+        const time_t back = now - 86400;
+        struct tm tm_back = {};
+        if (localtime_r(&back, &tm_back) != nullptr) {
+            char day_buf[16];
+            strftime(day_buf, sizeof(day_buf), "%Y-%m-%d", &tm_back);
+            pull("/api/device/v1/math/tasks?date=" + UrlEncode(day_buf));
+        }
+    }
+    if (fetched.empty()) {
+        tasks = std::move(cached);
+        return false;
+    }
+    MergeCache(cached, fetched);
+    tasks = std::move(cached);
+    SaveCache(tasks);
+    ESP_LOGI(TAG, "history merged, %u tasks total",
              static_cast<unsigned>(tasks.size()));
     return true;
 }
