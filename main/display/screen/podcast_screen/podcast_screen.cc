@@ -65,7 +65,7 @@ constexpr uint32_t kColorDone = 0x4ADE80;
 // 列表筛选：数学 / 英语 / 其余都归到读书。
 enum class PodcastCategory { Math = 0, English = 1, Reading = 2 };
 constexpr size_t kCategoryCount = 3;
-PodcastCategory s_category = PodcastCategory::Reading;
+PodcastCategory s_category = PodcastCategory::Math;
 // 单个倍速按钮：点一下在 0.8 / 1.0 / 1.2 之间轮播。
 constexpr float kSpeedOptions[] = {0.8f, 1.0f, 1.2f};
 constexpr size_t kSpeedOptionCount =
@@ -577,8 +577,8 @@ void UpdateControls(bool visible, bool playing) {
         s_ui.pause_label == nullptr) {
         return;
     }
-    // 语速三档常驻可见：开始播放前也能先选好，播放中随时切换。
-    lv_obj_t* extra[] = {s_ui.progress, s_ui.time_label};
+    // 进度条/时间/倍速只在播放时出现。
+    lv_obj_t* extra[] = {s_ui.progress, s_ui.time_label, s_ui.speed_btn};
     if (visible) {
         lv_obj_remove_flag(s_ui.pause_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_ui.stop_btn, LV_OBJ_FLAG_HIDDEN);
