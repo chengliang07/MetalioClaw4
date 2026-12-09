@@ -5,6 +5,7 @@
 #include <string>
 
 #include "utils/api_gate.h"
+#include "api_endpoints.h"
 #include "board.h"
 #include "cJSON.h"
 #include "esp_log.h"
@@ -201,6 +202,88 @@ void ParseTaskList(const std::string& body, std::vector<PlanTask>& out) {
 }
 
 }  // namespace
+
+bool PlanClient::Recognize(std::string wav, std::string& text,
+                           std::string& error) {
+    text.clear();
+    error.clear();
+    if (wav.empty()) {
+        error = "没有可识别的录音";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s_http_mutex);
+    auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) {
+        error = "网络未连接";
+        return false;
+    }
+    std::lock_guard<std::mutex> gate(api_gate::Mutex());
+    auto http = network->CreateHttp(0);
+    if (http == nullptr) {
+        error = "创建网络请求失败";
+        return false;
+    }
+    const std::string url = api::Url(api::kXiaozhiAsrWav);
+    http->SetTimeout(30000);
+    http->SetHeader("Accept", "*/*");
+    http->SetHeader("Connection", "close");
+    http->SetHeader("Content-Type", "application/octet-stream");
+    http->SetHeader("X-Device-Id", SystemInfo::GetMacAddress());
+    const size_t wav_bytes = wav.size();
+    http->SetContent(std::move(wav));
+    if (!http->Open("POST", url)) {
+        error = "连接识别服务失败";
+        return false;
+    }
+    std::string body;
+    char chunk[1024];
+    while (true) {
+        const int read = http->Read(chunk, sizeof(chunk));
+        if (read < 0) {
+            http->Close();
+            error = "读取识别结果失败";
+            return false;
+        }
+        if (read == 0) {
+            break;
+        }
+        body.append(chunk, static_cast<size_t>(read));
+        if (body.size() > 64 * 1024) {
+            break;
+        }
+    }
+    const int status = http->GetStatusCode();
+    http->Close();
+    ESP_LOGI(TAG, "ASR %u bytes -> %d: %.160s",
+             static_cast<unsigned>(wav_bytes), status, body.c_str());
+    if (status < 200 || status >= 300) {
+        error = "识别服务返回 HTTP " + std::to_string(status);
+        return false;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) {
+        error = "识别结果格式错误";
+        return false;
+    }
+    const cJSON* code = cJSON_GetObjectItem(root, "code");
+    if (cJSON_IsNumber(code) && code->valueint != 0) {
+        const char* msg = JsonString(root, "msg");
+        error = (msg != nullptr && msg[0] != '\0') ? msg : "识别失败";
+        cJSON_Delete(root);
+        return false;
+    }
+    const char* result = JsonString(root, "text");
+    if (result == nullptr || result[0] == '\0') {
+        result = JsonString(root, "result");
+    }
+    text = result != nullptr ? result : "";
+    cJSON_Delete(root);
+    if (text.empty()) {
+        error = "没听清，再说一次";
+        return false;
+    }
+    return true;
+}
 
 std::string PlanClient::Today() {
     const time_t now = time(nullptr);

@@ -35,5 +35,8 @@ public:
     // 对着某条待办说怎么改，云端返回更新后的这条。
     static bool EditWithVoice(const std::string& id, std::string wav,
                               PlanTask& out, std::string& error);
+    // 直接把一段 WAV 丢给云端 ASR，拿回文字（不走一丢语音通道）。
+    static bool Recognize(std::string wav, std::string& text,
+                          std::string& error);
     static std::string Today();
 };

@@ -2,12 +2,16 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "application.h"
+#include "audio_service.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -43,7 +47,34 @@ struct Ui {
     lv_obj_t* edit_status = nullptr;
     lv_obj_t* edit_done_btn = nullptr;
     lv_obj_t* kb_overlay = nullptr;
+    lv_obj_t* say_btn = nullptr;     // 说计划 / 停止 / 识别并保存
+    lv_obj_t* type_btn = nullptr;    // 文字输入
+    lv_obj_t* cancel_btn = nullptr;  // 取消这次录音
+    lv_obj_t* replay_btn = nullptr;  // 重听
+    lv_obj_t* rec_time = nullptr;    // 录音时长
+    lv_obj_t* level_bar = nullptr;   // 电平
+    lv_timer_t* rec_tick = nullptr;
 };
+
+enum class VoicePhase : uint8_t { Idle, Recording, Preview, Recognizing };
+
+constexpr int kVoiceSampleRate = 16000;
+constexpr int kVoiceFrameSamples = kVoiceSampleRate * 60 / 1000;
+constexpr int kVoiceMaxSeconds = 30;
+constexpr size_t kVoiceMaxBytes =
+    static_cast<size_t>(kVoiceSampleRate) * 2 * kVoiceMaxSeconds;
+
+VoicePhase s_voice_phase = VoicePhase::Idle;
+std::string s_voice_wav;
+uint32_t s_voice_start_ms = 0;
+std::atomic<bool> s_voice_stop{false};
+std::atomic<bool> s_voice_busy{false};
+
+void StartVoiceRecord();
+void StopVoiceRecord();
+void StartVoiceRecognize();
+void SetVoiceUi();
+std::vector<std::string> SplitPlanText(const std::string& text);
 
 Ui s_ui;
 lv_obj_t* s_return_screen = nullptr;
@@ -58,6 +89,7 @@ void BuildList();
 void RefreshEditText();
 void StartFetch();
 void StartAddTask(const std::string& text);
+void StartAddTasks(const std::vector<std::string>& texts);
 void StartUpdateText(const std::string& id, const std::string& text);
 void StartOp(const std::string& id, bool for_delete, bool desired_done);
 void BuildEditOverlay();
@@ -134,6 +166,8 @@ void OnRefreshClicked(lv_event_t* event);
 void OnDayClicked(lv_event_t* event);
 void OnWeekClicked(lv_event_t* event);
 void OnSayClicked(lv_event_t* event);
+void OnCancelClicked(lv_event_t* event);
+void OnReplayClicked(lv_event_t* event);
 void OnTypeClicked(lv_event_t* event);
 void OnScreenUnloaded(lv_event_t* event);
 void OnScreenDeleted(lv_event_t* event);
@@ -486,35 +520,44 @@ void OnTypeClicked(lv_event_t* /*event*/) {
     ShowKeyboard("");
 }
 
-void OnWakeWordForPlan(void* /*arg*/) {
-    // 页面切过去之后再唤起，避免在旧页面上开会话。
-    Application::GetInstance().WakeWordInvoke("你好一丢");
+void OnSayClicked(lv_event_t* /*event*/) {
+    // 页面内直接录音，交给云端 ASR 转文字，再拆成待办。
+    if (s_voice_phase == VoicePhase::Recording) {
+        StopVoiceRecord();
+        return;
+    }
+    if (s_voice_phase == VoicePhase::Recognizing) {
+        return;
+    }
+    if (s_voice_phase == VoicePhase::Preview) {
+        StartVoiceRecognize();
+        return;
+    }
+    StartVoiceRecord();
 }
 
-void OnSayClicked(lv_event_t* /*event*/) {
-    // 去猫头鹰那儿说，说完由 MCP 落库并自动回到计划丢。
-    PetScreen::ShowHint(I18n::T("跟我说说今天的计划，我帮你记下来"));
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_active.store(false, std::memory_order_release);
-    lv_obj_t* old_screen = lv_screen_active();
-    lv_obj_t* target = s_return_screen;
-    s_return_screen = nullptr;
-    if (target == nullptr || target == old_screen ||
-        !lv_obj_is_valid(target)) {
-        target = HomeScreen::Create();
+void OnCancelClicked(lv_event_t* /*event*/) {
+    if (s_voice_phase == VoicePhase::Recording) {
+        s_voice_stop.store(true, std::memory_order_release);
+        return;
     }
-    lv_screen_load(target);
-    if (old_screen != nullptr && old_screen != target) {
-        lv_obj_delete_async(old_screen);
+    s_voice_wav.clear();
+    s_voice_phase = VoicePhase::Idle;
+    SetVoiceUi();
+    SetStatus(I18n::T("已取消这次录音"));
+}
+
+void OnReplayClicked(lv_event_t* /*event*/) {
+    if (s_voice_wav.size() <= 44) {
+        SetStatus(I18n::T("没有可重听的录音"));
+        return;
     }
-    // 切到猫头鹰后自动开麦，用户不用再喊唤醒词。
-    lv_timer_t* timer = lv_timer_create(
-        [](lv_timer_t* t) {
-            lv_timer_delete(t);
-            OnWakeWordForPlan(nullptr);
-        },
-        500, nullptr);
-    (void)timer;
+    const auto* samples =
+        reinterpret_cast<const int16_t*>(s_voice_wav.data() + 44);
+    const size_t count = (s_voice_wav.size() - 44) / sizeof(int16_t);
+    Application::GetInstance().GetAudioService().PlayPcm(samples, count,
+                                                         kVoiceSampleRate);
+    SetStatus(I18n::T("正在重听…"));
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +684,37 @@ struct AddArg {
     uint32_t session = 0;
     std::string text;
 };
+
+struct AddManyArg {
+    uint32_t session = 0;
+    std::vector<std::string> texts;
+};
+
+void StartAddTasks(const std::vector<std::string>& texts) {
+    if (texts.empty()) {
+        SetStatus(I18n::T("没有识别到计划"));
+        return;
+    }
+    SetStatus(I18n::T("正在保存…"));
+    auto* arg = new AddManyArg{};
+    arg->session = s_session.load(std::memory_order_relaxed);
+    arg->texts = texts;
+    if (xTaskCreate(
+            [](void* raw) {
+                auto* add = static_cast<AddManyArg*>(raw);
+                auto* result = new OpResult{};
+                result->session = add->session;
+                result->is_add = true;
+                result->ok = PlanClient::AddTasks(add->texts, result->error);
+                delete add;
+                PostOp(result);
+                vTaskDelete(nullptr);
+            },
+            "plan_add_many", 8192, arg, 4, nullptr) != pdPASS) {
+        delete arg;
+        SetStatus(I18n::T("保存失败，请重试"));
+    }
+}
 
 void StartAddTask(const std::string& text) {
     SetStatus(I18n::T("正在保存…"));
@@ -813,6 +887,9 @@ void OnScreenUnloaded(lv_event_t* event) {
     if (target != s_ui.screen) {
         return;
     }
+    s_voice_stop.store(true, std::memory_order_release);
+    s_voice_phase = VoicePhase::Idle;
+    s_voice_wav.clear();
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_busy.store(false, std::memory_order_release);
@@ -826,6 +903,348 @@ void OnScreenDeleted(lv_event_t* event) {
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_ui = Ui{};
+}
+
+
+// ---------------------------------------------------------------------------
+// 录音 → 云端 ASR → 拆成待办（不走一丢语音通道）
+// ---------------------------------------------------------------------------
+
+
+void FillVoiceWavHeader(uint8_t* hdr, uint32_t data_bytes) {
+    const uint32_t sample_rate = kVoiceSampleRate;
+    const uint16_t channels = 1;
+    const uint16_t bits = 16;
+    const uint32_t byte_rate = sample_rate * channels * bits / 8;
+    const uint16_t block_align = channels * bits / 8;
+    const uint32_t riff_size = 36 + data_bytes;
+    auto put32 = [](uint8_t* p, uint32_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+        p[2] = (v >> 16) & 0xFF;
+        p[3] = (v >> 24) & 0xFF;
+    };
+    auto put16 = [](uint8_t* p, uint16_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+    };
+    std::memcpy(hdr, "RIFF", 4);
+    put32(hdr + 4, riff_size);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    put32(hdr + 16, 16);
+    put16(hdr + 20, 1);
+    put16(hdr + 22, channels);
+    put32(hdr + 24, sample_rate);
+    put32(hdr + 28, byte_rate);
+    put16(hdr + 32, block_align);
+    put16(hdr + 34, bits);
+    std::memcpy(hdr + 36, "data", 4);
+    put32(hdr + 40, data_bytes);
+}
+
+void SetVoiceUi() {
+    if (s_ui.say_btn == nullptr) {
+        return;
+    }
+    const bool idle = s_voice_phase == VoicePhase::Idle;
+    const bool recording = s_voice_phase == VoicePhase::Recording;
+    const bool preview = s_voice_phase == VoicePhase::Preview;
+    SetHidden(s_ui.rec_time, idle);
+    SetHidden(s_ui.level_bar, !recording);
+    SetHidden(s_ui.cancel_btn, !preview);
+    SetHidden(s_ui.replay_btn, !preview);
+    SetHidden(s_ui.type_btn, !idle);
+    lv_obj_set_style_bg_color(
+        s_ui.say_btn,
+        lv_color_hex(recording ? 0xDC2626 : kColorAccent), LV_PART_MAIN);
+    if (recording) {
+        SetButtonLabel(s_ui.say_btn, I18n::T("停止录音"));
+    } else if (preview) {
+        SetButtonLabel(s_ui.say_btn, I18n::T("识别并保存"));
+    } else if (s_voice_phase == VoicePhase::Recognizing) {
+        SetButtonLabel(s_ui.say_btn, I18n::T("识别中…"));
+    } else {
+        SetButtonLabel(s_ui.say_btn, I18n::T("说计划"));
+    }
+}
+
+void OnVoiceTick(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (s_voice_phase != VoicePhase::Recording || s_ui.rec_time == nullptr) {
+        return;
+    }
+    const uint32_t elapsed = lv_tick_elaps(s_voice_start_ms) / 1000;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%s %02u:%02u / 00:%02u", I18n::T("已录"),
+                  static_cast<unsigned>(elapsed / 60),
+                  static_cast<unsigned>(elapsed % 60),
+                  static_cast<unsigned>(kVoiceMaxSeconds));
+    lv_label_set_text(s_ui.rec_time, buf);
+    if (elapsed >= static_cast<uint32_t>(kVoiceMaxSeconds)) {
+        s_voice_stop.store(true, std::memory_order_release);
+    }
+}
+
+void PostVoiceLevel(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    lv_async_call(
+        [](void* arg) {
+            const int value = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+            if (s_ui.level_bar != nullptr) {
+                lv_bar_set_value(s_ui.level_bar, value, LV_ANIM_OFF);
+            }
+        },
+        reinterpret_cast<void*>(static_cast<intptr_t>(percent)));
+}
+
+struct VoiceRecordResult {
+    bool ok = false;
+    std::string error;
+    std::string wav;
+    int duration_ms = 0;
+};
+
+void PostVoiceRecord(VoiceRecordResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<VoiceRecordResult> resolved(
+                    static_cast<VoiceRecordResult*>(data));
+                if (!resolved->ok) {
+                    s_voice_phase = VoicePhase::Idle;
+                    SetVoiceUi();
+                    SetStatus(resolved->error.c_str());
+                    return;
+                }
+                s_voice_wav = std::move(resolved->wav);
+                s_voice_phase = VoicePhase::Preview;
+                SetVoiceUi();
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "%s %d.%d s", I18n::T("已录"),
+                              resolved->duration_ms / 1000,
+                              (resolved->duration_ms / 100) % 10);
+                SetStatus(buf);
+            },
+            result) != LV_RESULT_OK) {
+        delete result;
+    }
+}
+
+void StartVoiceRecord() {
+    s_voice_phase = VoicePhase::Recording;
+    s_voice_start_ms = lv_tick_get();
+    s_voice_stop.store(false, std::memory_order_release);
+    SetVoiceUi();
+    SetStatus(I18n::T("正在录音，说完点停止"));
+    if (s_ui.rec_tick == nullptr) {
+        s_ui.rec_tick = lv_timer_create(OnVoiceTick, 250, nullptr);
+    }
+
+    auto* context = new VoiceRecordResult{};
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<VoiceRecordResult*>(arg);
+                auto& as = Application::GetInstance().GetAudioService();
+                void* raw = heap_caps_malloc(kVoiceMaxBytes,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (raw == nullptr) {
+                    raw = heap_caps_malloc(kVoiceMaxBytes, MALLOC_CAP_8BIT);
+                }
+                if (raw == nullptr) {
+                    result->error = I18n::T("内存不足，无法录音");
+                    PostVoiceRecord(result);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+                auto* buffer = static_cast<uint8_t*>(raw);
+                const bool wake_was_running = as.IsWakeWordRunning();
+                if (wake_was_running) {
+                    as.EnableWakeWordDetection(false);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
+                size_t written = 0;
+                std::vector<int16_t> frame;
+                frame.reserve(kVoiceFrameSamples);
+                const int64_t start_us = esp_timer_get_time();
+                while (!s_voice_stop.load(std::memory_order_acquire) &&
+                       s_active.load(std::memory_order_relaxed)) {
+                    if (!as.ReadAudioData(frame, kVoiceSampleRate,
+                                          kVoiceFrameSamples)) {
+                        vTaskDelay(pdMS_TO_TICKS(5));
+                        continue;
+                    }
+                    const size_t bytes = frame.size() * sizeof(int16_t);
+                    if (written + bytes > kVoiceMaxBytes) {
+                        break;
+                    }
+                    std::memcpy(buffer + written, frame.data(), bytes);
+                    written += bytes;
+                    int64_t sum = 0;
+                    for (int16_t sample : frame) {
+                        sum += static_cast<int64_t>(sample) * sample;
+                    }
+                    const int rms = frame.empty()
+                                        ? 0
+                                        : static_cast<int>(std::sqrt(
+                                              static_cast<double>(sum) /
+                                              static_cast<double>(
+                                                  frame.size())));
+                    PostVoiceLevel(rms / 300);
+                }
+                if (wake_was_running &&
+                    Application::GetInstance().IsVoiceUiActive()) {
+                    as.EnableWakeWordDetection(true);
+                }
+                result->duration_ms =
+                    static_cast<int>((esp_timer_get_time() - start_us) / 1000);
+                if (result->duration_ms < 800 || written < 4096) {
+                    heap_caps_free(buffer);
+                    result->error = I18n::T("录音太短，再说一次");
+                    PostVoiceRecord(result);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+                uint8_t header[44];
+                FillVoiceWavHeader(header, static_cast<uint32_t>(written));
+                result->wav.reserve(sizeof(header) + written);
+                result->wav.assign(reinterpret_cast<const char*>(header),
+                                   sizeof(header));
+                result->wav.append(reinterpret_cast<const char*>(buffer),
+                                   written);
+                heap_caps_free(buffer);
+                result->ok = true;
+                PostVoiceRecord(result);
+                vTaskDelete(nullptr);
+            },
+            "plan_record", 8192, context, 4, nullptr) != pdPASS) {
+        delete context;
+        s_voice_phase = VoicePhase::Idle;
+        SetVoiceUi();
+        SetStatus(I18n::T("录音启动失败"));
+    }
+}
+
+void StopVoiceRecord() {
+    s_voice_stop.store(true, std::memory_order_release);
+    SetStatus(I18n::T("正在保存录音…"));
+}
+
+std::vector<std::string> SplitPlanText(const std::string& text) {
+    std::vector<std::string> items;
+    std::string current;
+    auto flush = [&]() {
+        // 去掉首尾空白
+        size_t begin = 0;
+        size_t end = current.size();
+        while (begin < end && (current[begin] == ' ' || current[begin] == '\t')) {
+            ++begin;
+        }
+        while (end > begin && (current[end - 1] == ' ' || current[end - 1] == '\t')) {
+            --end;
+        }
+        if (end > begin) {
+            items.push_back(current.substr(begin, end - begin));
+        }
+        current.clear();
+    };
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (ch == '\n' || ch == '\r' || ch == ',' || ch == ';') {
+            flush();
+            ++i;
+            continue;
+        }
+        // 中文标点：，。；、！？
+        if (ch == 0xEF && i + 2 < text.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+            const bool is_cjk_punct =
+                (b1 == 0xBC && (b2 == 0x8C || b2 == 0x9B)) ||  // ，；
+                (b1 == 0x80 && (b2 == 0x82 || b2 == 0x81 || b2 == 0x85)) ||
+                (b1 == 0x82 && b2 == 0x81) ||                    // 。
+                (b1 == 0x80 && b2 == 0x9C) || (b1 == 0x80 && b2 == 0x9D);
+            if (is_cjk_punct) {
+                flush();
+                i += 3;
+                continue;
+            }
+        }
+        current.push_back(text[i]);
+        ++i;
+    }
+    flush();
+    return items;
+}
+
+struct VoiceAsrResult {
+    bool ok = false;
+    std::string error;
+    std::string text;
+    std::string wav;
+    std::vector<std::string> items;
+};
+
+void PostVoiceAsr(VoiceAsrResult* result) {
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<VoiceAsrResult> resolved(
+                    static_cast<VoiceAsrResult*>(data));
+                s_voice_busy.store(false, std::memory_order_release);
+                if (!resolved->ok) {
+                    s_voice_phase = VoicePhase::Preview;
+                    SetVoiceUi();
+                    SetStatus(resolved->error.c_str());
+                    return;
+                }
+                s_voice_phase = VoicePhase::Idle;
+                SetVoiceUi();
+                s_voice_wav.clear();
+                SetStatus(resolved->text.c_str());
+                StartAddTasks(resolved->items);
+            },
+            result) != LV_RESULT_OK) {
+        s_voice_busy.store(false, std::memory_order_release);
+        delete result;
+    }
+}
+
+void StartVoiceRecognize() {
+    if (s_voice_wav.empty()) {
+        SetStatus(I18n::T("没有可识别的录音"));
+        return;
+    }
+    if (s_voice_busy.exchange(true)) {
+        return;
+    }
+    s_voice_phase = VoicePhase::Recognizing;
+    SetVoiceUi();
+    SetStatus(I18n::T("正在识别…"));
+    auto* context = new VoiceAsrResult{};
+    context->wav = std::move(s_voice_wav);
+    s_voice_wav.clear();
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* result = static_cast<VoiceAsrResult*>(arg);
+                std::string error;
+                result->ok = PlanClient::Recognize(std::move(result->wav),
+                                                   result->text, error);
+                result->error = error;
+                if (result->ok) {
+                    result->items = SplitPlanText(result->text);
+                }
+                PostVoiceAsr(result);
+                vTaskDelete(nullptr);
+            },
+            "plan_asr", 8192, context, 4, nullptr) != pdPASS) {
+        delete context;
+        s_voice_busy.store(false, std::memory_order_release);
+        s_voice_phase = VoicePhase::Idle;
+        SetVoiceUi();
+        SetStatus(I18n::T("识别启动失败"));
+    }
 }
 
 }  // namespace
@@ -879,15 +1298,49 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_scrollbar_mode(s_ui.list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
-    // 底部两个入口：对一丢说 / 文字输入（不再走页面内录音上传）
-    lv_obj_t* say = MakeButton(screen, 52, 560, 300, 88,
-                               I18n::T("对一丢说"), kColorAccent,
-                               OnSayClicked);
-    lv_obj_set_style_radius(say, 26, LV_PART_MAIN);
-    lv_obj_t* type = MakeButton(screen, 368, 560, 300, 88,
-                                I18n::T("文字输入"), 0x334155,
-                                OnTypeClicked);
-    lv_obj_set_style_radius(type, 26, LV_PART_MAIN);
+    // 底部：说计划（录音→ASR）/ 文字输入；录音时显示时长与电平
+    s_ui.say_btn = MakeButton(screen, 52, 556, 300, 84,
+                              I18n::T("说计划"), kColorAccent,
+                              OnSayClicked);
+    lv_obj_set_style_radius(s_ui.say_btn, 26, LV_PART_MAIN);
+    s_ui.type_btn = MakeButton(screen, 368, 556, 300, 84,
+                               I18n::T("文字输入"), 0x334155,
+                               OnTypeClicked);
+    lv_obj_set_style_radius(s_ui.type_btn, 26, LV_PART_MAIN);
+    s_ui.cancel_btn = MakeButton(screen, 52, 556, 148, 84,
+                                 I18n::T("取消"), 0x334155, OnCancelClicked);
+    lv_obj_set_style_radius(s_ui.cancel_btn, 26, LV_PART_MAIN);
+    s_ui.replay_btn = MakeButton(screen, 212, 556, 148, 84,
+                                 I18n::T("重听"), 0x2563EB, OnReplayClicked);
+    lv_obj_set_style_radius(s_ui.replay_btn, 26, LV_PART_MAIN);
+    SetHidden(s_ui.cancel_btn, true);
+    SetHidden(s_ui.replay_btn, true);
+
+    s_ui.rec_time = lv_label_create(screen);
+    lv_label_set_text(s_ui.rec_time, "");
+    lv_obj_set_pos(s_ui.rec_time, 52, 500);
+    lv_obj_set_width(s_ui.rec_time, 616);
+    lv_obj_set_style_text_font(s_ui.rec_time, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.rec_time, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_ui.rec_time, LV_TEXT_ALIGN_CENTER,
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.rec_time);
+    SetHidden(s_ui.rec_time, true);
+
+    s_ui.level_bar = lv_bar_create(screen);
+    lv_obj_set_pos(s_ui.level_bar, 152, 532);
+    lv_obj_set_size(s_ui.level_bar, 416, 16);
+    lv_bar_set_range(s_ui.level_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0x233252),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_ui.level_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ui.level_bar, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0xDC2626),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_ui.level_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_ui.level_bar, 8, LV_PART_INDICATOR);
+    SetHidden(s_ui.level_bar, true);
 
     s_ui.status = lv_label_create(screen);
     lv_label_set_text(s_ui.status, "");
@@ -923,6 +1376,9 @@ void PlanScreen::LifecycleCallback(screen_lifecycle_event_t event) {
                                       lv_color_hex(0x1E2A45), LV_PART_MAIN);
         }
         // 先画缓存，再刷新
+        s_voice_phase = VoicePhase::Idle;
+        s_voice_wav.clear();
+        SetVoiceUi();
         BuildList();
         StartFetch();
     } else {
