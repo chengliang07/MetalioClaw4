@@ -1612,8 +1612,7 @@ void BuildMenu() {
 
         lv_obj_t* icon = lv_image_create(cell);
         lv_image_set_src(icon, kMenuEntries[i].icon);
-        // 图标放大 20%，同时把点击冒泡到格子按钮上。
-        lv_image_set_scale(icon, 307);
+        // spng 不支持运行时缩放（设 scale 会变空白），保持原始尺寸。
         lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 8);
         screen_make_input_passive(icon);
         lv_obj_add_flag(icon, LV_OBJ_FLAG_EVENT_BUBBLE);

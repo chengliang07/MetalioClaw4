@@ -115,8 +115,8 @@ void McpServer::AddCommonTools() {
         // 学伴语音入口：打开一丢播客，返回时回到当前学伴页面。
         AddTool("self.app.open_podcast",
             "Open the Yidu Podcast (一丢播客) app on the device screen. "
-            "Use this tool when the user asks to open podcasts, browse podcast "
-            "episodes, or listen to a podcast.",
+            "Use this tool ONLY for podcasts (播客). "
+            "电臺/广播/radio are a different app: use self.app.open_radio.",
             PropertyList(),
             [](const PropertyList& properties) -> ReturnValue {
                 HomeScreen::RequestOpenPodcastFromCurrentScreen();
@@ -194,6 +194,33 @@ void McpServer::AddCommonTools() {
                 }
                 // 保存成功直接进计划丢，学生马上能看到。
                 HomeScreen::RequestOpenModuleById("plan");
+                return true;
+            });
+
+        // 电台 / 打卡丢 / 数学丢：避免模型把「电台」当成播客。
+        AddTool("self.app.open_radio",
+            "Open the Radio (电台/广播/收音机) app on the device screen. "
+            "Use this tool when the user asks for 电台, 广播, 收音机 or radio. "
+            "Do NOT use self.app.open_podcast for these words.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                HomeScreen::RequestOpenModuleById("radio");
+                return true;
+            });
+
+        AddTool("self.app.open_checkin",
+            "Open the Check-in (打卡丢) app: teacher-pushed daily check-in tasks.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                HomeScreen::RequestOpenModuleById("checkin");
+                return true;
+            });
+
+        AddTool("self.app.open_math",
+            "Open the Math (数学丢) app: explain math problems out loud.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ReturnValue {
+                HomeScreen::RequestOpenModuleById("math");
                 return true;
             });
 
