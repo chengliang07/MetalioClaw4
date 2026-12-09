@@ -162,23 +162,25 @@ bool HttpRequest(const char* method, const std::string& path,
     return false;
 }
 
+std::string SanitizeMathText(const std::string& in);
+
 void ParseTask(const cJSON* item, std::vector<MathTask>& out) {
     if (!cJSON_IsObject(item)) {
         return;
     }
     MathTask task;
     task.id = JsonString(item, "id");
-    task.title = JsonString(item, "title");
-    task.problem = JsonString(item, "problem");
+    task.title = SanitizeMathText(JsonString(item, "title"));
+    task.problem = SanitizeMathText(JsonString(item, "problem"));
     if (task.problem.empty()) {
-        task.problem = JsonString(item, "question");
+        task.problem = SanitizeMathText(JsonString(item, "question"));
     }
     task.date = JsonString(item, "date");
     if (task.date.empty()) {
         task.date = JsonString(item, "due_date");
     }
     task.status = JsonString(item, "status");
-    task.feedback = JsonString(item, "feedback");
+    task.feedback = SanitizeMathText(JsonString(item, "feedback"));
     task.attempts = JsonInt(item, "attempts", 0);
     if (task.id.empty()) {
         return;
@@ -197,7 +199,7 @@ void ApplyTaskJson(const cJSON* root, MathTask& out) {
     const cJSON* source = cJSON_IsObject(data) ? data : root;
     const char* feedback = JsonString(source, "feedback");
     if (feedback != nullptr && feedback[0] != '\0') {
-        out.feedback = feedback;
+        out.feedback = SanitizeMathText(feedback);
     }
     const char* status = JsonString(source, "status");
     if (status != nullptr && status[0] != '\0') {
@@ -292,6 +294,203 @@ void MergeCache(std::vector<MathTask>& cache,
     if (cache.size() > kMaxCachedTasks) {
         cache.resize(kMaxCachedTasks);
     }
+}
+
+
+// 老师端题干是 LaTeX，设备不渲染公式，这里把常见记号翻成能看懂的中文/符号。
+// 例：\overrightarrow{AB} -> 向量AB，\frac{a}{b} -> a/b，$..$ 去掉。
+std::string SanitizeMathText(const std::string& in);
+
+bool ReadBraced(const std::string& s, size_t& pos, std::string& out) {
+    out.clear();
+    if (pos >= s.size() || s[pos] != '{') {
+        return false;
+    }
+    int depth = 0;
+    size_t start = pos + 1;
+    for (size_t i = pos; i < s.size(); ++i) {
+        if (s[i] == '{') {
+            ++depth;
+        } else if (s[i] == '}') {
+            --depth;
+            if (depth == 0) {
+                out = s.substr(start, i - start);
+                pos = i + 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 单参数命令：读一个 {..}，没有花括号就取后面一个字符。
+std::string ReadArg(const std::string& s, size_t& pos) {
+    std::string out;
+    if (ReadBraced(s, pos, out)) {
+        return out;
+    }
+    if (pos < s.size()) {
+        return std::string(1, s[pos++]);
+    }
+    return std::string();
+}
+
+struct MathSymbol {
+    const char* cmd;
+    const char* text;
+};
+
+const MathSymbol kMathSymbols[] = {
+    {"times", "×"},       {"cdot", "·"},      {"div", "÷"},
+    {"pm", "±"},          {"mp", "∓"},        {"le", "≤"},
+    {"leq", "≤"},         {"ge", "≥"},        {"geq", "≥"},
+    {"ne", "≠"},          {"neq", "≠"},       {"approx", "≈"},
+    {"equiv", "≡"},       {"infty", "∞"},     {"angle", "∠"},
+    {"triangle", "△"},    {"perp", "⊥"},      {"parallel", "∥"},
+    {"because", "∵"},     {"therefore", "∴"}, {"in", "∈"},
+    {"notin", "∉"},       {"subset", "⊂"},    {"cup", "∪"},
+    {"cap", "∩"},         {"degree", "°"},    {"circ", "°"},
+    {"pi", "π"},          {"alpha", "α"},     {"beta", "β"},
+    {"gamma", "γ"},       {"delta", "δ"},     {"theta", "θ"},
+    {"lambda", "λ"},      {"mu", "μ"},        {"sigma", "σ"},
+    {"phi", "φ"},         {"omega", "ω"},     {"Rightarrow", "⇒"},
+    {"rightarrow", "→"},  {"leftarrow", "←"}, {"to", "→"},
+    {"ldots", "…"},       {"dots", "…"},      {"sum", "∑"},
+    {"int", "∫"},         {"prime", "′"},
+};
+
+std::string SanitizeMathText(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    while (i < in.size()) {
+        const char c = in[i];
+        if (c == '$') {
+            ++i;
+            continue;
+        }
+        if (c == '{' || c == '}') {
+            ++i;
+            continue;
+        }
+        if (c == '^' || c == '_') {
+            const char marker = c;
+            ++i;
+            std::string arg = ReadArg(in, i);
+            if (marker == '^' && arg.size() == 1 &&
+                (arg[0] == '2' || arg[0] == '3')) {
+                out += arg[0] == '2' ? "²" : "³";
+            } else if (!arg.empty()) {
+                // 下标/其它上标：退化成普通文字
+                out += arg;
+            }
+            continue;
+        }
+        if (c != '\\') {
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        // 命令
+        size_t j = i + 1;
+        std::string cmd;
+        while (j < in.size() &&
+               ((in[j] >= 'a' && in[j] <= 'z') ||
+                (in[j] >= 'A' && in[j] <= 'Z'))) {
+            cmd.push_back(in[j]);
+            ++j;
+        }
+        i = j;
+        if (cmd.empty()) {
+            // \frac 之外的 \{ \} \, \; 等
+            if (i < in.size()) {
+                ++i;
+            }
+            continue;
+        }
+        if (cmd == "overrightarrow" || cmd == "vec" || cmd == "overline") {
+            std::string arg = ReadArg(in, i);
+            out += "向量";
+            out += SanitizeMathText(arg);
+            continue;
+        }
+        if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac") {
+            std::string a = ReadArg(in, i);
+            std::string b = ReadArg(in, i);
+            out += SanitizeMathText(a);
+            out += "/";
+            out += SanitizeMathText(b);
+            continue;
+        }
+        if (cmd == "sqrt") {
+            std::string a = ReadArg(in, i);
+            out += "√";
+            out += SanitizeMathText(a);
+            continue;
+        }
+        if (cmd == "text" || cmd == "mathrm" || cmd == "mathbf" ||
+            cmd == "mathit" || cmd == "textbf") {
+            std::string a = ReadArg(in, i);
+            out += SanitizeMathText(a);
+            continue;
+        }
+        if (cmd == "left" || cmd == "right") {
+            if (i < in.size()) {
+                const char d = in[i];
+                if (d != '.' && d != ' ') {
+                    out.push_back(d);
+                }
+                ++i;
+            }
+            continue;
+        }
+        if (cmd == "quad" || cmd == "qquad") {
+            out += "  ";
+            continue;
+        }
+        if (cmd == "sin" || cmd == "cos" || cmd == "tan" || cmd == "log" ||
+            cmd == "ln") {
+            out += cmd;
+            out += " ";
+            continue;
+        }
+        const char* mapped = nullptr;
+        for (const auto& item : kMathSymbols) {
+            if (cmd == item.cmd) {
+                mapped = item.text;
+                break;
+            }
+        }
+        if (mapped != nullptr) {
+            out += mapped;
+            continue;
+        }
+        // 不认识的花括号参数一并吃掉，别把原文漏出来
+        size_t save = i;
+        std::string arg;
+        if (ReadBraced(in, save, arg)) {
+            i = save;
+            out += SanitizeMathText(arg);
+        }
+        // 否则直接丢弃这个命令名
+    }
+    // 收尾：把连续空白压成一个空格
+    std::string compact;
+    compact.reserve(out.size());
+    bool last_space = false;
+    for (char ch : out) {
+        const bool is_space = (ch == ' ' || ch == '\t');
+        if (is_space) {
+            if (!last_space) {
+                compact.push_back(' ');
+            }
+            last_space = true;
+        } else {
+            compact.push_back(ch);
+            last_space = false;
+        }
+    }
+    return compact;
 }
 
 }  // namespace
