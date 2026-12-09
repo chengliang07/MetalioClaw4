@@ -839,12 +839,8 @@ void UpdateBubble() {
         return;
     }
     if (s_voice_state == kDeviceStateListening) {
-        // 它刚说完话、正等学生接话：安静 2.5 秒还没动静就回到唤醒提示，
-        // 避免一直停在「我在听，请说」。
-        if (s_speak_end_ms != 0 && lv_tick_elaps(s_speak_end_ms) > 2500) {
-            SetSubtitle(I18n::T("说「你好一丢」唤醒我"), kColorSubtle);
-            return;
-        }
+        // 对话期间恒定提示「我在听，请说」：用户在会话中思考停顿是正常的，
+        // 不能因为安静 2.5 秒就改口说"唤起唤词"，那会被理解为会话已结束。
         SetSubtitle(I18n::T("我在听，请说"), kColorSubtle);
         return;
     }
