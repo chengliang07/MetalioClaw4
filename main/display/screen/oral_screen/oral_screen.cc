@@ -676,6 +676,9 @@ bool post_ui(uint32_t session, State state, const char* status,
                     }
                     if (item->append_user) {
                         s_user_text += item->append;
+                    } else if (s_user_text == "…") {
+                        // 气泡里还是占位：直接换成正文，不能拼成 "…正文"。
+                        s_user_text = item->append;
                     } else if (item->turn == s_ui_turn) {
                         // 同一轮：服务端给的是全量快照（ASR 会回头修订），直接替换。
                         s_user_text = item->append;
