@@ -667,6 +667,9 @@ bool post_ui(uint32_t session, State state, const char* status,
                     } else if (s_user_text.rfind(item->append, 0) == 0) {
                         // 新快照包含旧文本：用新的。
                         s_user_text = item->append;
+                    } else if (s_user_text.find(item->append) == 0) {
+                        // 新快照是旧文本的前缀（ASR 重新从头给了一遍）：
+                        // 保留更长的旧文本，不能拼上去，否则出现重复字母/单词。
                     } else {
                         // 不同轮但时间极近：VAD 把一句长话拆成了两段，
                         // 不能拿后半段覆盖前半段，拼起来才完整。
