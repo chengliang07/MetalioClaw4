@@ -676,6 +676,9 @@ bool post_ui(uint32_t session, State state, const char* status,
                     }
                     if (item->append_user) {
                         s_user_text += item->append;
+                    } else if (s_user_text == "…") {
+                        // 气泡里还是占位：直接换成正文，不能拼成 "…正文"。
+                        s_user_text = item->append;
                     } else if (item->turn == s_ui_turn) {
                         // 同一轮：服务端给的是全量快照（ASR 会回头修订），直接替换。
                         s_user_text = item->append;
@@ -2351,7 +2354,7 @@ void OralScreen::Interrupt() {
     clear_audio_queue();
     // 打断瞬间扬声器还有余音：上行静音 300ms（覆盖 I2S DMA 余量 + 尾音），
     // 太大会把用户打断后说的头几个字一起吞掉。
-    s_uplink_mute_until_ms.store(now_ms() + 300, std::memory_order_relaxed);
+    s_uplink_mute_until_ms.store(now_ms() + 120, std::memory_order_relaxed);
     clear_tx_queue();
     // 打断 = 新的一句：必须换 turn id，否则新转写会回填到上一条气泡里
     // （表现就是“点了打断，上一条字幕被改写”）。
