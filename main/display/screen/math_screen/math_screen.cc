@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -71,6 +72,9 @@ struct Ui {
     lv_obj_t* record_btn = nullptr;
     lv_obj_t* cancel_btn = nullptr;
     lv_obj_t* upload_btn = nullptr;
+    lv_obj_t* rec_time = nullptr;   // 录音时长 / 阶段提示
+    lv_obj_t* level_bar = nullptr;  // 录音电平
+    lv_timer_t* tick = nullptr;     // 录音/上传进度定时器
 };
 
 Ui s_ui;
@@ -87,6 +91,7 @@ std::atomic<bool> s_fetch_busy{false};
 lv_timer_t* s_fetch_watch = nullptr;
 uint32_t s_fetch_start_ms = 0;
 std::atomic<bool> s_upload_busy{false};
+std::string s_phase_text;
 
 void BuildList();
 // 今天的任务排前面，其余按日期倒序（历史任务也要能看到）。
@@ -170,6 +175,75 @@ void SetButtonColor(lv_obj_t* btn, uint32_t color) {
     lv_obj_set_style_bg_color(btn, lv_color_hex(color), LV_PART_MAIN);
 }
 
+
+// 录音/上传的实时反馈：时长、电平、阶段提示
+uint32_t s_phase_start_ms = 0;
+bool s_upload_phase = false;
+
+void SetRecTimeText(const char* text) {
+    if (s_ui.rec_time != nullptr) {
+        lv_label_set_text(s_ui.rec_time, text != nullptr ? text : "");
+    }
+}
+
+void OnPhaseTick(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const uint32_t elapsed = lv_tick_elaps(s_phase_start_ms) / 1000;
+    char buf[48];
+    if (!s_upload_phase) {
+        std::snprintf(buf, sizeof(buf), "%s %02u:%02u / %02u:%02u",
+                      I18n::T("已录"), static_cast<unsigned>(elapsed / 60),
+                      static_cast<unsigned>(elapsed % 60),
+                      static_cast<unsigned>(kMaxRecordSeconds / 60),
+                      static_cast<unsigned>(kMaxRecordSeconds % 60));
+        SetRecTimeText(buf);
+        if (elapsed >= static_cast<uint32_t>(kMaxRecordSeconds)) {
+            s_stop_recording.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    std::snprintf(buf, sizeof(buf), "%s %us", I18n::T("已等待"),
+                  static_cast<unsigned>(elapsed));
+    if (s_ui.status != nullptr) {
+        char line[64];
+        std::snprintf(line, sizeof(line), "%s %s",
+                      s_phase_text.empty() ? I18n::T("正在上传…")
+                                           : s_phase_text.c_str(),
+                      buf);
+        lv_label_set_text(s_ui.status, line);
+    }
+}
+
+void PostLevel(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    lv_async_call(
+        [](void* arg) {
+            const int value = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+            if (s_ui.level_bar != nullptr) {
+                lv_bar_set_value(s_ui.level_bar, value, LV_ANIM_OFF);
+            }
+        },
+        reinterpret_cast<void*>(static_cast<intptr_t>(percent)));
+}
+
+void StartPhaseTick(bool upload) {
+    s_upload_phase = upload;
+    s_phase_start_ms = lv_tick_get();
+    if (s_ui.tick == nullptr) {
+        s_ui.tick = lv_timer_create(OnPhaseTick, 250, nullptr);
+    }
+}
+
+void StopPhaseTick() {
+    if (s_ui.tick != nullptr) {
+        lv_timer_delete(s_ui.tick);
+        s_ui.tick = nullptr;
+    }
+}
+
 void ApplyPhase(Phase phase) {
     s_phase = phase;
     switch (phase) {
@@ -177,24 +251,33 @@ void ApplyPhase(Phase phase) {
             SetButtonHidden(s_ui.record_btn, false);
             lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
             SetButtonColor(s_ui.record_btn, kColorRecord);
-            SetButtonLabel(s_ui.record_btn, I18n::T("停止"));
+            SetButtonLabel(s_ui.record_btn, I18n::T("停止录音"));
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.level_bar, false);
+            StartPhaseTick(false);
             break;
         case Phase::Preview:
+            StopPhaseTick();
+            SetButtonHidden(s_ui.level_bar, true);
             SetButtonHidden(s_ui.record_btn, true);
             SetButtonHidden(s_ui.cancel_btn, false);
             SetButtonHidden(s_ui.upload_btn, false);
             break;
         case Phase::Grading:
+            SetButtonHidden(s_ui.level_bar, true);
             SetButtonHidden(s_ui.record_btn, false);
             lv_obj_add_state(s_ui.record_btn, LV_STATE_DISABLED);
             SetButtonColor(s_ui.record_btn, 0x475569);
             SetButtonLabel(s_ui.record_btn, I18n::T("批改中…"));
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            StartPhaseTick(true);
             break;
         case Phase::Done: {
+            StopPhaseTick();
+            SetButtonHidden(s_ui.level_bar, true);
+            SetRecTimeText("");
             if (s_current >= s_tasks.size()) {
                 break;
             }
@@ -214,6 +297,9 @@ void ApplyPhase(Phase phase) {
         case Phase::Detail:
         case Phase::List:
         default:
+            StopPhaseTick();
+            SetButtonHidden(s_ui.level_bar, true);
+            SetRecTimeText("");
             lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
@@ -638,6 +724,20 @@ void StartRecording() {
                     }
                     std::memcpy(buffer + written, frame.data(), bytes);
                     written += bytes;
+                    // 实时电平：每帧算一次 RMS，UI 显示动态条
+                    {
+                        int64_t sum = 0;
+                        for (int16_t sample : frame) {
+                            sum += static_cast<int64_t>(sample) * sample;
+                        }
+                        const int rms = frame.empty()
+                                            ? 0
+                                            : static_cast<int>(std::sqrt(
+                                                  static_cast<double>(sum) /
+                                                  static_cast<double>(
+                                                      frame.size())));
+                        PostLevel(rms / 300);
+                    }
                     if ((esp_timer_get_time() - start_us) / 1000 >=
                         kMaxRecordSeconds * 1000) {
                         break;
@@ -684,6 +784,8 @@ void StopRecording() {
 }
 
 void CancelPreview() {
+    StopPhaseTick();
+    SetRecTimeText("");
     s_wav.clear();
     ApplyPhase(Phase::Detail);
     SetStatus(I18n::T("已取消这次录音"));
@@ -712,12 +814,19 @@ void PostUpload(UploadResult* result) {
                     return;
                 }
                 s_upload_busy.store(false, std::memory_order_release);
+                StopPhaseTick();
+                SetRecTimeText("");
                 if (resolved->index >= s_tasks.size()) {
                     return;
                 }
                 if (!resolved->ok) {
+                    // 上传失败：录音留着，学生可以直接再点一次上传。
+                    if (!resolved->wav.empty()) {
+                        s_wav = resolved->wav;
+                    }
                     ApplyPhase(Phase::Preview);
                     SetStatus(resolved->error.c_str());
+                    SetRecTimeText(resolved->error.c_str());
                     return;
                 }
                 if (resolved->index < s_tasks.size()) {
@@ -766,7 +875,8 @@ void StartUpload() {
         return;
     }
     ApplyPhase(Phase::Grading);
-    SetStatus(I18n::T("正在上传并等待批改…"));
+    s_phase_text = I18n::T("正在上传录音…");
+    SetStatus(s_phase_text.c_str());
 
     auto* context = new UploadResult{};
     context->session = s_session.load(std::memory_order_relaxed);
@@ -778,13 +888,15 @@ void StartUpload() {
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<UploadResult*>(arg);
-                if (!MathClient::UploadAttempt(result->id,
-                                               std::move(result->wav),
+                s_phase_text = I18n::T("正在上传录音…");
+                // 传副本：失败时把原始录音还给页面重传。
+                if (!MathClient::UploadAttempt(result->id, result->wav,
                                                result->task, result->error)) {
                     PostUpload(result);
                     vTaskDelete(nullptr);
                     return;
                 }
+                s_phase_text = I18n::T("老师正在批改…");
                 // 上传成功后轮询批改结果，最多等 90 秒。
                 const int64_t start_us = esp_timer_get_time();
                 while (s_active.load(std::memory_order_relaxed) &&
@@ -1038,6 +1150,17 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.attempts);
 
+    s_ui.rec_time = lv_label_create(s_ui.detail_page);
+    lv_label_set_text(s_ui.rec_time, "");
+    lv_obj_set_pos(s_ui.rec_time, 30, 396);
+    lv_obj_set_width(s_ui.rec_time, 660);
+    lv_obj_set_style_text_font(s_ui.rec_time, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_ui.rec_time, lv_color_hex(kColorSubtle),
+                                LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_ui.rec_time, LV_TEXT_ALIGN_CENTER,
+                                LV_PART_MAIN);
+    screen_make_input_passive(s_ui.rec_time);
+
     s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 440, 220, 92,
                                  I18n::T("开始讲题"), kColorRecord,
                                  OnRecordClicked);
@@ -1048,6 +1171,20 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                  OnUploadClicked);
     SetButtonHidden(s_ui.cancel_btn, true);
     SetButtonHidden(s_ui.upload_btn, true);
+
+    s_ui.level_bar = lv_bar_create(s_ui.detail_page);
+    lv_obj_set_pos(s_ui.level_bar, 150, 548);
+    lv_obj_set_size(s_ui.level_bar, 420, 18);
+    lv_bar_set_range(s_ui.level_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0x233252),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_ui.level_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ui.level_bar, 9, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(kColorRecord),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_ui.level_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_ui.level_bar, 9, LV_PART_INDICATOR);
+    SetButtonHidden(s_ui.level_bar, true);
 
     s_ui.status = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.status, "");
