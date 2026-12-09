@@ -17,7 +17,7 @@
 
 param(
     [switch]$SkipBuild,
-    [int]$Baud = 460800,
+    [int]$Baud = 921600,
     [string]$Port = 'COM12',
     [string]$LastFlashed = ''
 )
@@ -162,11 +162,23 @@ if ($needAssets) { $parts += ' + assets' }
 Write-Host ("[flash-all] flashing partitions: {0} (NVS untouched)" -f $parts)
 
 $ok = $false
-for ($try = 1; $try -le 5; $try++) {
-    & $py -m esptool @fargs
-    if ($LASTEXITCODE -eq 0) { $ok = $true; break }
-    Write-Host "[flash-all] attempt $try failed, retrying" -ForegroundColor Yellow
-    Start-Sleep -Seconds 5
+# 先按默认波特率烧；不稳就自动降速，避免固定等待 5 次白耗时间
+$baud_plan = @($Baud)
+if ($Baud -ne 460800) { $baud_plan += 460800 }
+if ($Baud -ne 115200) { $baud_plan += 115200 }
+foreach ($b in $baud_plan) {
+    $args_b = @()
+    for ($i = 0; $i -lt $fargs.Count; $i++) {
+        if ($fargs[$i] -eq "$Baud") { $args_b += "$b" } else { $args_b += $fargs[$i] }
+    }
+    for ($try = 1; $try -le 2; $try++) {
+        & $py -m esptool @args_b
+        if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+        Write-Host "[flash-all] flash failed at $b baud (attempt $try)" -ForegroundColor Yellow
+        Start-Sleep -Seconds 3
+    }
+    if ($ok) { break }
+    Write-Host "[flash-all] retrying at lower baud" -ForegroundColor Yellow
 }
 if (-not $ok) { Fail 'flash failed (check USB / power cycle the device)' }
 

@@ -27,32 +27,14 @@ try {
     $rev = (git rev-parse --short HEAD) 2>$null
     Write-Host "[build] $repoRoot @ $rev" -ForegroundColor Cyan
 
-    $stamp = Join-Path $repoRoot 'build\.provenance_head'
 
     if ($Clean) {
         Write-Host '[build] 清理构建目录...' -ForegroundColor Yellow
         & $python $idfPy fullclean 2>$null | Out-Null
-        Remove-Item $stamp -ErrorAction SilentlyContinue
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-    $headFull = (git rev-parse HEAD).Trim()
-    $needReconf = $true
-    if ((Test-Path $stamp) -and (Test-Path (Join-Path $repoRoot 'build\build.ninja'))) {
-        $prev = Get-Content $stamp -Raw -ErrorAction SilentlyContinue
-        if (($null -ne $prev) -and ($prev.Trim() -eq $headFull)) { $needReconf = $false }
-    }
-    if ($needReconf) {
-        Write-Host '[build] HEAD 变化或首次构建，重跑 CMake 配置（刷新固件提交号）...' -ForegroundColor Yellow
-        & $python -u $idfPy reconfigure 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host '[build] reconfigure 失败' -ForegroundColor Red
-            exit 1
-        }
-        Set-Content -Path $stamp -Value $headFull -NoNewline -Encoding ascii
-    }
-
+    # 提交号由 main/git_info.cmake 在编译时生成，所以不需要 reconfigure。
     & $python -u $idfPy -DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON --ccache build 2>&1 |
         Tee-Object -FilePath (Join-Path $repoRoot 'build.log') | Out-Null
     $code = $LASTEXITCODE

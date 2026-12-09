@@ -315,34 +315,31 @@ idf_component_register(SRCS ${SOURCES}
 
 target_link_libraries(${COMPONENT_LIB} PRIVATE idf::esp_driver_tsens)
 
-# Build provenance: stamp the git commit into the firmware so the boot banner
-# always tells which source tree produced this binary.
-execute_process(
-    COMMAND git rev-parse --short HEAD
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE APP_GIT_COMMIT
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-# 只统计"已跟踪文件"的改动：未跟踪的临时文件（build.log、草稿）不算 dirty，
-# 否则固件永远显示 dirty=1，失去参考意义。
-execute_process(
-    COMMAND git status --porcelain --untracked-files=no
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE APP_GIT_STATUS
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-if(NOT APP_GIT_COMMIT)
-    set(APP_GIT_COMMIT "unknown")
-endif()
-if(APP_GIT_STATUS)
-    set(APP_GIT_DIRTY 1)
-else()
-    set(APP_GIT_DIRTY 0)
-endif()
-target_compile_definitions(${COMPONENT_LIB} PRIVATE
-    APP_GIT_COMMIT="${APP_GIT_COMMIT}"
-    APP_GIT_DIRTY=${APP_GIT_DIRTY})
-message(STATUS "Firmware provenance: ${APP_GIT_COMMIT} dirty=${APP_GIT_DIRTY}")
+# Build provenance: 提交号在**编译时**生成（见 git_info.cmake），不在配置阶段。
+# 配置阶段取值的旧做法会让增量编译一直带着旧提交号；而为了刷新它每轮 reconfigure
+# 又会导致大面积重编（编译从 1 分钟涨到 5~11 分钟）。
+set(APP_GIT_INFO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/app_git_info.h")
+# 只在 git 引用变化时才重跑生成脚本，没有提交变化时构建是真正的空转。
+set(APP_GIT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/HEAD")
+foreach(ref refs/heads/main refs/heads/master)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/${ref}")
+        list(APPEND APP_GIT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/${ref}")
+    endif()
+endforeach()
+
+add_custom_command(
+    OUTPUT ${APP_GIT_INFO_HEADER}
+    COMMAND ${CMAKE_COMMAND}
+            -DREPO_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
+            -DOUT_FILE=${APP_GIT_INFO_HEADER}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/git_info.cmake
+    DEPENDS ${APP_GIT_DEPENDS}
+    COMMENT "Stamping git commit into firmware"
+    VERBATIM)
+add_custom_target(app_git_info DEPENDS ${APP_GIT_INFO_HEADER})
+add_dependencies(${COMPONENT_LIB} app_git_info)
+target_include_directories(${COMPONENT_LIB} PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 
 # panic 写 Flash coredump 分区（需 partitions 含 subtype=coredump）

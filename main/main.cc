@@ -25,6 +25,14 @@
 
 #define TAG "main"
 
+// 编译时生成的 git 信息（见 main/git_info.cmake）：每次 build 会刷新，
+// 不再依赖 CMake 配置阶段，因此不需要 reconfigure 也能拿到真实提交号。
+#if defined(__has_include)
+#  if __has_include("app_git_info.h")
+#    include "app_git_info.h"
+#  endif
+#endif
+
 #ifndef APP_GIT_COMMIT
 #define APP_GIT_COMMIT "unknown"
 #endif
