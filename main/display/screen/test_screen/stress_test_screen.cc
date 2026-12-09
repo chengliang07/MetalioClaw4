@@ -638,6 +638,7 @@ lv_obj_t* StressTestScreen::Create() {
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     BuildSetupPanel(scr);
+    TestUiStripShadows(scr);
 
     screen_attach_lifecycle(scr, stress_test_lifecycle_cb);
     screen_attach_swipe_back(scr, OnSwipeBackToMenu);

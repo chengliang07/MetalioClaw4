@@ -54,3 +54,7 @@ lv_obj_t* TestUiCreateMenuRow(lv_obj_t* parent, const char* title,
                               lv_event_cb_t on_click_cb);
 
 void TestUiNavigateTo(lv_obj_t* (*create_screen)());
+
+// 测试页统一去掉阴影：LVGL 默认主题给按钮自带一层向下投影，页面里再套卡片时
+// 看着像"一个套一个"。屏幕创建完调一次即可（会递归处理子对象）。
+void TestUiStripShadows(lv_obj_t* obj);

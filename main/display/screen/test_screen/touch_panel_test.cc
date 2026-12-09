@@ -331,5 +331,6 @@ lv_obj_t* TouchPanelTest::Create() {
     screen_attach_lifecycle(scr, touch_panel_lifecycle_cb);
     lv_obj_add_event_cb(scr, OnScreenUnloaded, LV_EVENT_SCREEN_UNLOADED,
                         nullptr);
+    TestUiStripShadows(scr);
     return scr;
 }
