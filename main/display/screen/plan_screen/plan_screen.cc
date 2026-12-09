@@ -301,26 +301,38 @@ void CloseEditOverlay() {
 }
 
 // ---------------------------------------------------------------------------
-// 键盘输入
+// 键盘输入（自绘英文/数字键盘：LVGL 自带键盘在这块屏上排版会错乱）
 // ---------------------------------------------------------------------------
 bool s_keyboard_for_edit = false;
+std::string s_kb_text;
+lv_obj_t* s_kb_value = nullptr;
 
 void CloseKeyboard() {
     if (s_ui.kb_overlay != nullptr) {
         lv_obj_delete(s_ui.kb_overlay);
         s_ui.kb_overlay = nullptr;
+        s_kb_value = nullptr;
+    }
+    s_kb_text.clear();
+}
+
+void RefreshKbValue() {
+    if (s_kb_value == nullptr) {
+        return;
+    }
+    if (s_kb_text.empty()) {
+        lv_label_set_text(s_kb_value, I18n::T("点下面的字母输入"));
+        lv_obj_set_style_text_color(s_kb_value, lv_color_hex(kColorSubtle),
+                                    LV_PART_MAIN);
+    } else {
+        lv_label_set_text(s_kb_value, s_kb_text.c_str());
+        lv_obj_set_style_text_color(s_kb_value, lv_color_hex(kColorText),
+                                    LV_PART_MAIN);
     }
 }
 
-// 键盘确认（键盘 READY 和界面上的「确定」共用）
-void SubmitKeyboardInput(lv_obj_t* ta) {
-    std::string text;
-    if (ta != nullptr) {
-        const char* raw = lv_textarea_get_text(ta);
-        if (raw != nullptr) {
-            text = raw;
-        }
-    }
+void SubmitKeyboardInput() {
+    const std::string text = s_kb_text;
     CloseKeyboard();
     if (text.empty()) {
         SetStatus(I18n::T("没有输入内容"));
@@ -334,85 +346,139 @@ void SubmitKeyboardInput(lv_obj_t* ta) {
     StartAddTask(text);
 }
 
-void OnKeyboardReady(lv_event_t* event) {
-    lv_obj_t* ta = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
-    SubmitKeyboardInput(ta);
-}
-
 void OnKeyboardCancel(lv_event_t* /*event*/) {
     CloseKeyboard();
+}
+
+void OnKeyClicked(lv_event_t* event) {
+    const char* key = static_cast<const char*>(lv_event_get_user_data(event));
+    if (key == nullptr) {
+        return;
+    }
+    if (std::strcmp(key, "OK") == 0) {
+        SubmitKeyboardInput();
+        return;
+    }
+    if (std::strcmp(key, "CANCEL") == 0) {
+        CloseKeyboard();
+        return;
+    }
+    if (std::strcmp(key, "DEL") == 0) {
+        if (!s_kb_text.empty()) {
+            s_kb_text.pop_back();
+        }
+    } else if (std::strcmp(key, "SPACE") == 0) {
+        if (s_kb_text.size() < 60) {
+            s_kb_text.push_back(' ');
+        }
+    } else if (s_kb_text.size() < 60) {
+        s_kb_text += key;
+    }
+    RefreshKbValue();
+}
+
+lv_obj_t* MakeKey(lv_obj_t* parent, int32_t x, int32_t y, int32_t w,
+                  int32_t h, const char* label, const char* key,
+                  uint32_t color) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_radius(btn, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0xFFFFFF),
+                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_30, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_add_event_cb(btn, OnKeyClicked, LV_EVENT_CLICKED,
+                        const_cast<char*>(key));
+    lv_obj_t* text = lv_label_create(btn);
+    lv_label_set_text(text, label);
+    lv_obj_set_style_text_font(text, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(text, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_center(text);
+    return btn;
 }
 
 void ShowKeyboard(const char* initial) {
     if (s_ui.screen == nullptr || s_ui.kb_overlay != nullptr) {
         return;
     }
+    s_kb_text = initial != nullptr ? initial : "";
     lv_obj_t* overlay = lv_obj_create(s_ui.screen);
     s_ui.kb_overlay = overlay;
     lv_obj_remove_style_all(overlay);
     lv_obj_set_pos(overlay, 0, 0);
     lv_obj_set_size(overlay, kPanelSize, kPanelSize);
     lv_obj_set_style_bg_color(overlay, lv_color_hex(0x05080F), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(overlay, LV_OPA_80, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_90, LV_PART_MAIN);
     lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
     screen_swipe_back_ignore(overlay, true);
 
-    // 顶部标题
     lv_obj_t* title = lv_label_create(overlay);
     lv_label_set_text(title, s_keyboard_for_edit ? I18n::T("修改这条计划")
                                                  : I18n::T("输入一条计划"));
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 40, 26);
+    lv_obj_set_pos(title, 40, 22);
     screen_make_input_passive(title);
 
-    // 输入框：圆角卡片
-    lv_obj_t* ta = lv_textarea_create(overlay);
-    lv_obj_set_pos(ta, 40, 78);
-    lv_obj_set_size(ta, 640, 96);
-    lv_textarea_set_one_line(ta, true);
-    lv_textarea_set_max_length(ta, 60);
-    lv_textarea_set_text(ta, initial != nullptr ? initial : "");
-    lv_textarea_set_placeholder_text(ta, I18n::T("例如：背 20 个单词"));
-    lv_obj_set_style_bg_color(ta, lv_color_hex(0x16203A), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(ta, 22, LV_PART_MAIN);
-    lv_obj_set_style_border_width(ta, 1, LV_PART_MAIN);
-    lv_obj_set_style_border_color(ta, lv_color_hex(0x2C3A55), LV_PART_MAIN);
-    lv_obj_set_style_pad_all(ta, 18, LV_PART_MAIN);
-    lv_obj_set_style_text_font(ta, &font_puhui_20_4, LV_PART_MAIN);
-    lv_obj_set_style_text_color(ta, lv_color_hex(kColorText), LV_PART_MAIN);
-    lv_obj_set_style_text_color(
-        ta, lv_color_hex(kColorSubtle),
-        LV_PART_MAIN | static_cast<lv_part_t>(LV_PART_TEXTAREA_PLACEHOLDER));
+    // 已输入内容
+    lv_obj_t* box = lv_obj_create(overlay);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, 40, 76);
+    lv_obj_set_size(box, 640, 92);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x16203A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, 22, LV_PART_MAIN);
+    lv_obj_set_style_border_width(box, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(box, lv_color_hex(0x2C3A55),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_pad_all(box, 18, LV_PART_MAIN);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    screen_swipe_back_ignore(box, true);
 
-    // 取消 / 确定 胶囊按钮
-    lv_obj_t* cancel = MakeButton(overlay, 40, 196, 200, 64,
-                                  I18n::T("取消"), 0x334155, OnKeyboardCancel);
-    lv_obj_set_style_radius(cancel, 32, LV_PART_MAIN);
-    lv_obj_t* ok = MakeButton(overlay, 480, 196, 200, 64,
-                              I18n::T("确定"), kColorAccent, nullptr);
-    lv_obj_set_style_radius(ok, 32, LV_PART_MAIN);
-    lv_obj_add_event_cb(
-        ok,
-        [](lv_event_t* event) {
-            SubmitKeyboardInput(
-                static_cast<lv_obj_t*>(lv_event_get_user_data(event)));
-        },
-        LV_EVENT_CLICKED, ta);
+    s_kb_value = lv_label_create(box);
+    lv_label_set_long_mode(s_kb_value, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(s_kb_value, 604);
+    lv_obj_set_style_text_font(s_kb_value, &font_puhui_20_4, LV_PART_MAIN);
+    screen_make_input_passive(s_kb_value);
+    RefreshKbValue();
 
-    // 键盘：底部满宽，配色跟页面一致
-    lv_obj_t* kb = lv_keyboard_create(overlay);
-    lv_obj_set_pos(kb, 0, 288);
-    lv_obj_set_size(kb, 720, 432);
-    lv_obj_set_style_bg_color(kb, lv_color_hex(0x0E1526), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(kb, 0, LV_PART_MAIN);
-    lv_obj_set_style_text_font(kb, &font_puhui_20_4, LV_PART_MAIN);
-    lv_keyboard_set_textarea(kb, ta);
-    lv_obj_add_event_cb(kb, OnKeyboardReady, LV_EVENT_READY, ta);
-    lv_obj_add_event_cb(kb, OnKeyboardCancel, LV_EVENT_CANCEL, nullptr);
+    // 字母/数字键：10 列 x 4 行
+    static const char* kRows[4] = {
+        "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123", "456789-_",
+    };
+    constexpr int32_t kKeyW = 62;
+    constexpr int32_t kKeyH = 64;
+    constexpr int32_t kGapX = 6;
+    constexpr int32_t kGapY = 8;
+    constexpr int32_t kStartX = 40;
+    constexpr int32_t kStartY = 184;
+    static char s_key_buf[4][11];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 10; ++c) {
+            const char ch = kRows[r][c];
+            s_key_buf[r][c] = ch;
+            s_key_buf[r][c + 1] = '\0';
+            char label[2] = {ch, '\0'};
+            MakeKey(overlay, kStartX + c * (kKeyW + kGapX),
+                    kStartY + r * (kKeyH + kGapY), kKeyW, kKeyH, label,
+                    s_key_buf[r] + c, 0x1E2A45);
+        }
+    }
+
+    // 底部：空格 / 删除 / 取消 / 确定
+    const int32_t bottom_y = kStartY + 4 * (kKeyH + kGapY);
+    MakeKey(overlay, 40, bottom_y, 236, 64, I18n::T("空格"), "SPACE",
+            0x1E2A45);
+    MakeKey(overlay, 286, bottom_y, 128, 64, I18n::T("删除"), "DEL",
+            0x334155);
+    MakeKey(overlay, 424, bottom_y, 128, 64, I18n::T("取消"), "CANCEL",
+            0x334155);
+    MakeKey(overlay, 562, bottom_y, 118, 64, I18n::T("确定"), "OK",
+            kColorAccent);
 }
 
 void OnTypeClicked(lv_event_t* /*event*/) {
