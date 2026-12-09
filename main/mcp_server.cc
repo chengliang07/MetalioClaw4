@@ -219,7 +219,8 @@ void McpServer::AddCommonTools() {
         "daily=true \u8868\u793a\u6bcf\u5929\u91cd\u590d\u3002\n"
         "label \u662f\u63d0\u9192\u5185\u5bb9\uff08\u5982\u201c\u559d\u6c34\u201d\uff09\u3002\u8bbe\u7f6e\u6210\u529f\u540e\u8bf7\u544a\u8bc9\u7528\u6237\u5177\u4f53\u65f6\u95f4\u3002",
         PropertyList({
-            Property("minutes", kPropertyTypeInteger, 1, 1440),
+            // 最小值取 0：模型不会把 1 当成默认值，避免"8点"被当成 1 分钟
+            Property("minutes", kPropertyTypeInteger, 0, 1440),
             Property("hour", kPropertyTypeInteger, 0, 23),
             Property("minute", kPropertyTypeInteger, 0, 59),
             Property("daily", kPropertyTypeBoolean),
@@ -242,14 +243,17 @@ void McpServer::AddCommonTools() {
             bool daily = false;
             ESP_LOGI("AlarmTool", "A3 parsed min=%d hour=%d label_len=%u", minutes,
                      hour, (unsigned)label.size());
-            if (TryGet(properties, "minutes", &minutes)) {
-                ESP_LOGI("AlarmTool", "A4 call SetAfterMinutes(%d)", minutes);
-                id = svc.SetAfterMinutes(minutes, label, &at);
-                ESP_LOGI("AlarmTool", "A5 SetAfterMinutes -> id=%d", id);
-            } else if (TryGet(properties, "hour", &hour)) {
+            // 先判绝对时间：模型常把 minutes 填成 schema 最小值 1，
+            // 导致"明天八点"被当成"1 分钟后"。
+            if (TryGet(properties, "hour", &hour)) {
                 TryGet(properties, "minute", &minute);
                 TryGet(properties, "daily", &daily);
+                ESP_LOGI("AlarmTool", "A4 SetAtTime(%d:%d daily=%d)", hour,
+                         minute, daily ? 1 : 0);
                 id = svc.SetAtTime(hour, minute, daily, label, &at);
+            } else if (TryGet(properties, "minutes", &minutes) && minutes > 0) {
+                ESP_LOGI("AlarmTool", "A4 call SetAfterMinutes(%d)", minutes);
+                id = svc.SetAfterMinutes(minutes, label, &at);
             }
             if (id < 0) {
                 return std::string("\u8bbe\u7f6e\u5931\u8d25\uff08\u53c2\u6570\u4e0d\u5bf9\u6216\u5df2\u6ee1 8 \u4e2a\uff09\u3002");
