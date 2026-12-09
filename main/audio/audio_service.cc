@@ -825,6 +825,46 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     }
 }
 
+void AudioService::PlayPcm(const int16_t* data, size_t samples,
+                           int sample_rate) {
+    if (data == nullptr || samples == 0 || codec_ == nullptr) {
+        return;
+    }
+    const int out_rate = codec_->output_sample_rate();
+    if (out_rate <= 0) {
+        return;
+    }
+    std::vector<int16_t> pcm;
+    if (sample_rate != out_rate) {
+        OpusResampler resampler;
+        resampler.Configure(sample_rate, out_rate);
+        const size_t out_samples = static_cast<size_t>(samples) * out_rate /
+                                   static_cast<size_t>(sample_rate);
+        pcm.resize(out_samples);
+        resampler.Process(data, static_cast<int>(samples), pcm.data());
+    } else {
+        pcm.assign(data, data + samples);
+    }
+
+    // 按 60ms 分帧塞进播放队列，复用现有输出线程。
+    const size_t frame = static_cast<size_t>(out_rate) * 60 / 1000;
+    if (frame == 0) {
+        return;
+    }
+    for (size_t off = 0; off < pcm.size(); off += frame) {
+        const size_t count = std::min(frame, pcm.size() - off);
+        auto task = std::make_unique<AudioTask>();
+        task->type = kAudioTaskTypeDecodeToPlaybackQueue;
+        task->timestamp = 0;
+        task->generation = 0;
+        task->pcm.assign(pcm.begin() + static_cast<long>(off),
+                         pcm.begin() + static_cast<long>(off + count));
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        audio_playback_queue_.push_back(std::move(task));
+    }
+    audio_queue_cv_.notify_all();
+}
+
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();

@@ -73,6 +73,7 @@ struct Ui {
     lv_obj_t* cancel_btn = nullptr;
     lv_obj_t* upload_btn = nullptr;
     lv_obj_t* rec_time = nullptr;   // 录音时长 / 阶段提示
+    lv_obj_t* replay_btn = nullptr; // 重听刚才的录音
     lv_obj_t* level_bar = nullptr;  // 录音电平
     lv_timer_t* tick = nullptr;     // 录音/上传进度定时器
 };
@@ -254,6 +255,7 @@ void ApplyPhase(Phase phase) {
             SetButtonLabel(s_ui.record_btn, I18n::T("停止录音"));
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.replay_btn, true);
             SetButtonHidden(s_ui.level_bar, false);
             StartPhaseTick(false);
             break;
@@ -263,6 +265,7 @@ void ApplyPhase(Phase phase) {
             SetButtonHidden(s_ui.record_btn, true);
             SetButtonHidden(s_ui.cancel_btn, false);
             SetButtonHidden(s_ui.upload_btn, false);
+            SetButtonHidden(s_ui.replay_btn, false);
             break;
         case Phase::Grading:
             SetButtonHidden(s_ui.level_bar, true);
@@ -272,6 +275,7 @@ void ApplyPhase(Phase phase) {
             SetButtonLabel(s_ui.record_btn, I18n::T("批改中…"));
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.replay_btn, true);
             StartPhaseTick(true);
             break;
         case Phase::Done: {
@@ -285,6 +289,7 @@ void ApplyPhase(Phase phase) {
             lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.replay_btn, true);
             if (task.attempts >= kMaxAttempts) {
                 SetButtonHidden(s_ui.record_btn, true);
             } else {
@@ -303,6 +308,7 @@ void ApplyPhase(Phase phase) {
             lv_obj_remove_state(s_ui.record_btn, LV_STATE_DISABLED);
             SetButtonHidden(s_ui.cancel_btn, true);
             SetButtonHidden(s_ui.upload_btn, true);
+            SetButtonHidden(s_ui.replay_btn, true);
             SetButtonHidden(s_ui.record_btn, false);
             SetButtonColor(s_ui.record_btn, kColorRecord);
             SetButtonLabel(s_ui.record_btn, I18n::T("开始讲题"));
@@ -932,6 +938,18 @@ void StartUpload() {
 // ---------------------------------------------------------------------------
 // 事件
 // ---------------------------------------------------------------------------
+void OnReplayClicked(lv_event_t* /*event*/) {
+    if (s_wav.size() <= 44) {
+        SetStatus(I18n::T("没有可重听的录音"));
+        return;
+    }
+    const auto* samples = reinterpret_cast<const int16_t*>(s_wav.data() + 44);
+    const size_t count = (s_wav.size() - 44) / sizeof(int16_t);
+    Application::GetInstance().GetAudioService().PlayPcm(samples, count,
+                                                         kSampleRate);
+    SetStatus(I18n::T("正在重听…"));
+}
+
 void OnRecordClicked(lv_event_t* /*event*/) {
     if (s_phase == Phase::Recording) {
         StopRecording();
@@ -1161,19 +1179,23 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.rec_time);
 
-    s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 440, 220, 92,
+    s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 424, 220, 92,
                                  I18n::T("开始讲题"), kColorRecord,
                                  OnRecordClicked);
-    s_ui.cancel_btn = MakeButton(s_ui.detail_page, 130, 548, 200, 72,
-                                 I18n::T("取消"), 0x334155, OnCancelClicked);
-    s_ui.upload_btn = MakeButton(s_ui.detail_page, 390, 548, 200, 72,
+    s_ui.cancel_btn = MakeButton(s_ui.detail_page, 40, 560, 196, 68,
+                                 I18n::T("取消重录"), 0x334155,
+                                 OnCancelClicked);
+    s_ui.replay_btn = MakeButton(s_ui.detail_page, 262, 560, 196, 68,
+                                 I18n::T("重听"), 0x2563EB, OnReplayClicked);
+    s_ui.upload_btn = MakeButton(s_ui.detail_page, 484, 560, 196, 68,
                                  I18n::T("确认上传"), kColorAccent,
                                  OnUploadClicked);
     SetButtonHidden(s_ui.cancel_btn, true);
     SetButtonHidden(s_ui.upload_btn, true);
+    SetButtonHidden(s_ui.replay_btn, true);
 
     s_ui.level_bar = lv_bar_create(s_ui.detail_page);
-    lv_obj_set_pos(s_ui.level_bar, 150, 548);
+    lv_obj_set_pos(s_ui.level_bar, 150, 528);
     lv_obj_set_size(s_ui.level_bar, 420, 18);
     lv_bar_set_range(s_ui.level_bar, 0, 100);
     lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0x233252),
@@ -1188,7 +1210,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.status = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_pos(s_ui.status, 30, 624);
+    lv_obj_set_pos(s_ui.status, 30, 648);
     lv_obj_set_width(s_ui.status, 660);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);

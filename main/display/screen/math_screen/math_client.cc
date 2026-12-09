@@ -47,7 +47,8 @@ std::string FriendlyError(const char* code, int status) {
         return "设备未授权，请联系老师";
     }
     if (status == 404) {
-        return "这道题已经不存在，刷新看看";
+        // 只有明确返回 task_not_found 才算"题目没了"，否则是整个接口没部署。
+        return "数学服务还没开通，稍后再试";
     }
     if (status == 409) {
         return "这道题已经讲满 3 次";

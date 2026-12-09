@@ -144,6 +144,8 @@ public:
                        std::function<void()> on_detected = nullptr,
                        bool flush_preroll = false);
     void PlaySound(const std::string_view& sound);
+    // 播放一段 PCM16 单声道数据（录音试听用），sample_rate 与输出率不同会自动重采样。
+    void PlayPcm(const int16_t* data, size_t samples, int sample_rate);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
