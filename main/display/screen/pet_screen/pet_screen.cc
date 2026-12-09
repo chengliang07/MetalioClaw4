@@ -1579,7 +1579,7 @@ void BuildMenu() {
 
     lv_obj_t* panel = lv_obj_create(overlay);
     lv_obj_remove_style_all(panel);
-    lv_obj_set_size(panel, 470, 330);
+    lv_obj_set_size(panel, 560, 392);
     lv_obj_center(panel);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x141C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_MAIN);
@@ -1590,18 +1590,19 @@ void BuildMenu() {
     lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    constexpr int32_t kCellW = 150;
-    constexpr int32_t kCellH = 142;
-    constexpr int32_t kLeft = 10;
+    // 格子放大：图标区更好点中（原来 150x136 偏小，容易点空）。
+    constexpr int32_t kCellW = 176;
+    constexpr int32_t kCellH = 168;
+    constexpr int32_t kLeft = 16;
     // 上下留白对齐：格子上沿到面板顶 = 第二排文字到底边。
-    constexpr int32_t kTop = 32;
+    constexpr int32_t kTop = 28;
     for (int i = 0; i < 6; ++i) {
         const int col = i % 3;
         const int row = i / 3;
         lv_obj_t* cell = lv_button_create(panel);
         lv_obj_remove_style_all(cell);
         lv_obj_set_pos(cell, kLeft + col * kCellW, kTop + row * kCellH);
-        lv_obj_set_size(cell, kCellW, kCellH - 6);
+        lv_obj_set_size(cell, kCellW, kCellH - 8);
         lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, LV_PART_MAIN);
         lv_obj_set_style_bg_color(cell, lv_color_hex(0xFFFFFF),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1615,16 +1616,20 @@ void BuildMenu() {
 
         lv_obj_t* icon = lv_image_create(cell);
         lv_image_set_src(icon, kMenuEntries[i].icon);
-        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 4);
+        // 图标放大 20%，同时把点击冒泡到格子按钮上。
+        lv_image_set_scale(icon, 307);
+        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 8);
         screen_make_input_passive(icon);
+        lv_obj_add_flag(icon, LV_OBJ_FLAG_EVENT_BUBBLE);
 
         lv_obj_t* label = lv_label_create(cell);
         lv_label_set_text(label, I18n::T(kMenuEntries[i].label));
         lv_obj_set_style_text_font(label, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(label, lv_color_hex(0xCBD5E1),
                                     LV_PART_MAIN);
-        lv_obj_align(label, LV_ALIGN_BOTTOM_MID, 0, -16);
+        lv_obj_align(label, LV_ALIGN_BOTTOM_MID, 0, -18);
         screen_make_input_passive(label);
+        lv_obj_add_flag(label, LV_OBJ_FLAG_EVENT_BUBBLE);
     }
 }
 
