@@ -409,6 +409,15 @@ bool ends_sentence(const char* text) {
 }
 
 // 合并连续换行/空白，避免流式分片在气泡里留下空行。
+// ASR 偶尔把英文听成中文（已固定 language=en，仍会发生）。
+// 用来识别一段文本里是否含 CJK，避免中文快照覆盖已有英文。
+bool has_cjk(const std::string& text) {
+    for (unsigned char ch : text) {
+        if (ch >= 0xE4 && ch <= 0xE9) return true;
+    }
+    return false;
+}
+
 std::string normalize_text(const std::string& input) {
     std::string out;
     out.reserve(input.size());
@@ -659,6 +668,12 @@ bool post_ui(uint32_t session, State state, const char* status,
                 if (!is_placeholder && s_user_text_label != nullptr &&
                     (item->turn == s_ui_turn || recent)) {
                     std::lock_guard<std::mutex> lock(s_text_mutex);
+                    // 中文快照不覆盖已有英文（ASR 误识别），保持英文原话。
+                    if (has_cjk(item->append) && !has_cjk(s_user_text)) {
+                        ESP_LOGW(TAG, "skip cjk snapshot %u bytes",
+                                 (unsigned)item->append.size());
+                        return;
+                    }
                     if (item->append_user) {
                         s_user_text += item->append;
                     } else if (item->turn == s_ui_turn) {
