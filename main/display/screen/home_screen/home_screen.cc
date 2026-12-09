@@ -430,6 +430,9 @@ struct AppEntry {
     bool requires_wifi;
 };
 
+// 上一个模块 id：Launch* 里用它告诉目标页面"从哪来"，返回键据此回原页面
+static std::string s_prev_module_id;
+
 void LaunchGame2048(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* game = Game2048::Create();
@@ -482,7 +485,7 @@ void LaunchMusic(screen_lifecycle_cb_t lifecycle_cb) {
 
 void LaunchRadio(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
-    lv_obj_t* app = RadioScreen::Create();
+    lv_obj_t* app = RadioScreen::Create(s_prev_module_id);
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
     if (old_scr != nullptr && old_scr != app) {
@@ -1068,6 +1071,7 @@ void OpenModuleByIdAsync(void* arg) {
         if (entry.id != nullptr && entry.launch != nullptr &&
             *id == entry.id) {
             ESP_LOGI(TAG_HOME, "voice open module: %s", entry.id);
+            s_prev_module_id = s_current_module_id;
             s_current_module_id = normalize_id(*id);
             entry.launch(entry.lifecycle_cb);
             return;

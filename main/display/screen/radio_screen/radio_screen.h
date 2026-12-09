@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "lvgl.h"
 #include "screen_util.h"
 
@@ -13,6 +15,8 @@
 // ---------------------------------------------------------------------------
 class RadioScreen {
 public:
-    static lv_obj_t* Create();
+    // return_module_id：从哪个模块进来的（如 "pet"）。
+    // 返回键优先回到该模块，空则回桌面。
+    static lv_obj_t* Create(const std::string& return_module_id = std::string());
     static void LifecycleCallback(screen_lifecycle_event_t event);
 };

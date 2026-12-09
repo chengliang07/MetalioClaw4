@@ -42,6 +42,7 @@ LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
 
 namespace {
+std::string s_return_module_id;  // 进来时的模块 id，返回键优先回它
 
 constexpr const char* TAG = "RadioScreen";
 constexpr int kRadioSampleRate = 16000;
@@ -1350,6 +1351,13 @@ void OnSwipeBack() {
         return;
     }
     RequestSessionStop(false);
+    // 从某个模块（如"一丢"）进来的，返回键回那个模块，而不是一路退回桌面
+    if (!s_return_module_id.empty() && s_return_module_id != "radio") {
+        const std::string target = s_return_module_id;
+        s_return_module_id.clear();
+        HomeScreen::RequestOpenModuleById(target.c_str());
+        return;
+    }
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* home = HomeScreen::Create();
     lv_screen_load(home);
@@ -1707,7 +1715,8 @@ void BuildUsageHint(lv_obj_t* scr) {
 
 }  // namespace
 
-lv_obj_t* RadioScreen::Create() {
+lv_obj_t* RadioScreen::Create(const std::string& return_module_id) {
+    s_return_module_id = return_module_id;
     // 旧页可能尚未 UNLOAD：先删 timer，避免野指针回调 + 句柄泄漏
     if (s_ui.viz_timer != nullptr) {
         lv_timer_delete(s_ui.viz_timer);

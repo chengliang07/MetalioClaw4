@@ -25,6 +25,11 @@ LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
 
 namespace {
+// 多久没人理就睡觉：用户明确要求 15 秒，而不是后端字段决定的"总是睡"
+constexpr uint32_t kSleepAfterIdleMs = 15000;
+// 当前是否处于"本地判定的睡觉"状态（用于状态切换时只刷一次脸）
+bool s_local_dormant = false;
+
 
 constexpr const char* TAG = "PetScreen";
 constexpr int32_t kPanelSize = 720;
@@ -797,6 +802,14 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
         ESP_LOGW(TAG, "wake word lost, re-assert voice ui");
         app.SetVoiceUiDesired(true);
     }
+    // 空闲满 15 秒自动入睡；有任何交互 s_last_active_ms 会被刷新而醒来
+    if (!s_local_dormant && !VoiceOverrideActive() &&
+        lv_tick_elaps(s_last_active_ms) >= kSleepAfterIdleMs) {
+        s_local_dormant = true;
+        s_base_mood = PetMood::Sleep;
+        ApplyFace(PetMood::Sleep);
+        UpdateBubble();
+    }
     RefreshVoiceUi();
 }
 
@@ -876,7 +889,13 @@ void SetState(const PetState& state) {
     s_state = state;
     s_has_state = true;
 
-    const PetMood mood = state.dormant
+    // 睡着条件只由"多久没人理"决定（15 秒）；不再直接采用后端 dormant 字段，
+    // 否则会出现"一丢总是睡"的现象。语音活动/tap 都会刷新 s_last_active_ms。
+    const bool dormant_now =
+        !VoiceOverrideActive() &&
+        lv_tick_elaps(s_last_active_ms) >= kSleepAfterIdleMs;
+    s_local_dormant = dormant_now;
+    const PetMood mood = dormant_now
                              ? PetMood::Sleep
                              : state.satiety < 30 ? PetMood::Think
                                                   : PetMood::Idle;
@@ -1613,7 +1632,7 @@ void BuildMenu() {
         lv_obj_t* icon = lv_image_create(cell);
         lv_image_set_src(icon, kMenuEntries[i].icon);
         // spng 不支持运行时缩放（设 scale 会变空白），保持原始尺寸。
-        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 8);
+        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 12);
         screen_make_input_passive(icon);
         lv_obj_add_flag(icon, LV_OBJ_FLAG_EVENT_BUBBLE);
 
@@ -1622,7 +1641,10 @@ void BuildMenu() {
         lv_obj_set_style_text_font(label, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(label, lv_color_hex(0xCBD5E1),
                                     LV_PART_MAIN);
-        lv_obj_align(label, LV_ALIGN_BOTTOM_MID, 0, -18);
+        // 标签紧贴图标下沿：图标与文字之间不再留大空隙（按实际图片高度算）
+        lv_obj_update_layout(icon);
+        const int32_t icon_h = lv_obj_get_height(icon);
+        lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 12 + icon_h + 6);
         screen_make_input_passive(label);
         lv_obj_add_flag(label, LV_OBJ_FLAG_EVENT_BUBBLE);
     }
@@ -1934,7 +1956,10 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
         // 进页时就把“安静计时”清零，唤醒提示可以立刻出现；
         // 一旦真的开始对话，时间戳会被语音事件刷新。
-        s_last_active_ms = lv_tick_get() - kWakeHintQuietMs;
+        // 进页面算"刚刚有过交互"：醒来状态，15 秒没人理才睡；
+        // 唤醒提示由 idle 分支自己按 kWakeHintQuietMs 计时，不需要提前扣时间。
+        s_last_active_ms = lv_tick_get();
+        s_local_dormant = false;
         s_has_transient = false;
         s_has_pending_reaction = false;
         StartIdleTimer();
