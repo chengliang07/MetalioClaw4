@@ -1346,6 +1346,32 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                     post_ui(session, State::Answering, "思考中…", BubbleRole::User,
                             text->valuestring, false, false, false, false, true);
                 }
+            } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
+                       text->valuestring[0] != '\0') {
+                // 逐字快照有时会被截断（出现缩写/漏词）。只有当整句明显更长
+                // 时才补全；同长度的语法清洗不覆盖，学生原话保持不动。
+                size_t streamed_len = 0;
+                {
+                    std::lock_guard<std::mutex> lock(s_text_mutex);
+                    streamed_len = s_user_text.size();
+                }
+                bool done_has_cjk = false;
+                for (const unsigned char* p =
+                         reinterpret_cast<const unsigned char*>(text->valuestring);
+                     *p != '\0'; ++p) {
+                    if (*p >= 0xE4 && *p <= 0xE9) {
+                        done_has_cjk = true;
+                        break;
+                    }
+                }
+                const size_t done_len = std::strlen(text->valuestring);
+                if (!done_has_cjk && done_len > streamed_len * 5 / 4 &&
+                    done_len > streamed_len + 6) {
+                    post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                            text->valuestring, false, false, false, false, true);
+                    ESP_LOGW(TAG, "user text upgraded %u -> %u bytes",
+                             (unsigned)streamed_len, (unsigned)done_len);
+                }
             }
             s_user_streamed.store(false, std::memory_order_release);
         } else if (s_user_streamed.exchange(false, std::memory_order_acq_rel)) {
