@@ -135,6 +135,7 @@ void TestUiShowConfirmDialog(const char* message, TestUiConfirmResultCb cb,
 
     CreateConfirmButton(btn_row, I18n::T("否"), kTestColorError, false);
     CreateConfirmButton(btn_row, I18n::T("是"), kTestColorHigh, true);
+    TestUiStripShadows(mask);
 }
 
 void TestUiDismissConfirmDialog() {
@@ -315,6 +316,18 @@ lv_obj_t* TestUiCreateMenuRow(lv_obj_t* parent, const char* title,
     }
     screen_swipe_back_ignore(row, true);
     return row;
+}
+
+void TestUiStripShadows(lv_obj_t* obj) {
+    if (obj == nullptr) {
+        return;
+    }
+    lv_obj_set_style_shadow_width(obj, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+    const uint32_t count = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < count; ++i) {
+        TestUiStripShadows(lv_obj_get_child(obj, i));
+    }
 }
 
 void TestUiNavigateTo(lv_obj_t* (*create_screen)()) {

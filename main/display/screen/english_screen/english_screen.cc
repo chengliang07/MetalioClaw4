@@ -79,6 +79,121 @@ std::string BuildFallbackAudioUrl(const std::string& text) {
            encoded;
 }
 
+// 选项里不显示词性：“n. 苹果” → “苹果”，“动词：跑” → “跑”。
+// 只认真白名单里的词性标记，认不出来就原样返回，避免误删正文。
+bool IsPartOfSpeechWord(const std::string& word) {
+    static const char* const kWords[] = {
+        "n",    "v",   "vt",  "vi",   "adj",  "adv",   "prep", "conj",
+        "pron", "num", "art", "aux",  "int",  "phr",   "abbr", "pl",
+        "det",  "suf", "pref", "aux-v", "link-v"};
+    for (const char* candidate : kWords) {
+        if (word == candidate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string LowerAscii(std::string text) {
+    for (char& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+// 跳过词性标记与正文之间的分隔符，返回正文起点；没有分隔符返回 npos。
+size_t SkipPosSeparator(const std::string& text, size_t pos) {
+    size_t after_spaces = pos;
+    while (after_spaces < text.size() &&
+           (text[after_spaces] == ' ' || text[after_spaces] == '\t')) {
+        ++after_spaces;
+    }
+    if (after_spaces >= text.size()) {
+        return std::string::npos;
+    }
+    if (after_spaces > pos) {
+        // 有空格就算分隔符（“adj 大的”）。
+        return after_spaces;
+    }
+    static const char* const kSeparators[] = {":", "：", "、", "，", ",", ")",
+                                              "）", "-",  "—", "·"};
+    for (const char* separator : kSeparators) {
+        const size_t len = std::strlen(separator);
+        if (text.compare(pos, len, separator) != 0) {
+            continue;
+        }
+        size_t body = pos + len;
+        while (body < text.size() &&
+               (text[body] == ' ' || text[body] == '\t')) {
+            ++body;
+        }
+        return body < text.size() ? body : std::string::npos;
+    }
+    return std::string::npos;
+}
+
+std::string StripPartOfSpeech(const std::string& text) {
+    size_t start = 0;
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t')) {
+        ++start;
+    }
+    if (start >= text.size()) {
+        return text;
+    }
+
+    // 1) 英文缩写：n. / adj. / vt / phr.
+    size_t word_end = start;
+    while (word_end < text.size() && word_end - start < 9) {
+        const char ch = text[word_end];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-') {
+            ++word_end;
+        } else {
+            break;
+        }
+    }
+    const std::string word =
+        LowerAscii(text.substr(start, word_end - start));
+    if (!word.empty() && word_end > start && IsPartOfSpeechWord(word)) {
+        size_t cursor = word_end;
+        bool had_dot = false;
+        if (cursor < text.size() && text[cursor] == '.') {
+            ++cursor;
+            had_dot = true;
+        }
+        size_t body = SkipPosSeparator(text, cursor);
+        if (body == std::string::npos && had_dot) {
+            // “n.苹果” 这种没有分隔符的写法。
+            while (cursor < text.size() &&
+                   (text[cursor] == ' ' || text[cursor] == '\t')) {
+                ++cursor;
+            }
+            body = cursor < text.size() ? cursor : std::string::npos;
+        }
+        if (body != std::string::npos) {
+            return text.substr(body);
+        }
+    }
+
+    // 2) 中文词性前缀：名词 / 动词 / 形容词 …（必须跟分隔符）
+    static const char* const kChinesePoses[] = {
+        "形容词", "感叹词", "名词", "动词", "副词", "介词",
+        "连词",   "代词",   "冠词", "数词", "量词", "短语",
+        "词组",   "助词",   "叹词"};
+    for (const char* pos : kChinesePoses) {
+        const size_t len = std::strlen(pos);
+        if (text.compare(start, len, pos) != 0) {
+            continue;
+        }
+        const size_t body = SkipPosSeparator(text, start + len);
+        if (body != std::string::npos) {
+            return text.substr(body);
+        }
+    }
+    return text;
+}
+
 enum class RequestKind : uint8_t {
     Tasks,
     Review,
@@ -703,8 +818,9 @@ void BuildChoice() {
     for (size_t i = 0; i < entry.options.size(); ++i) {
         const int32_t x = static_cast<int32_t>(16 + (i % 2) * 328);
         const int32_t y = static_cast<int32_t>(278 + (i / 2) * 96);
+        const std::string option_text = StripPartOfSpeech(entry.options[i]);
         s_choice_buttons[i] = CreateChoiceButton(
-            s_ui.content, x, y, 312, 84, entry.options[i].c_str(),
+            s_ui.content, x, y, 312, 84, option_text.c_str(),
             OnChoiceClicked, i);
     }
 }
