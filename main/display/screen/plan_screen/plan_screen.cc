@@ -312,8 +312,8 @@ void CloseKeyboard() {
     }
 }
 
-void OnKeyboardReady(lv_event_t* event) {
-    lv_obj_t* ta = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
+// 键盘确认（键盘 READY 和界面上的「确定」共用）
+void SubmitKeyboardInput(lv_obj_t* ta) {
     std::string text;
     if (ta != nullptr) {
         const char* raw = lv_textarea_get_text(ta);
@@ -334,6 +334,11 @@ void OnKeyboardReady(lv_event_t* event) {
     StartAddTask(text);
 }
 
+void OnKeyboardReady(lv_event_t* event) {
+    lv_obj_t* ta = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
+    SubmitKeyboardInput(ta);
+}
+
 void OnKeyboardCancel(lv_event_t* /*event*/) {
     CloseKeyboard();
 }
@@ -347,25 +352,67 @@ void ShowKeyboard(const char* initial) {
     lv_obj_remove_style_all(overlay);
     lv_obj_set_pos(overlay, 0, 0);
     lv_obj_set_size(overlay, kPanelSize, kPanelSize);
-    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(overlay, LV_OPA_70, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x05080F), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_80, LV_PART_MAIN);
     lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    screen_swipe_back_ignore(overlay, true);
 
+    // 顶部标题
+    lv_obj_t* title = lv_label_create(overlay);
+    lv_label_set_text(title, s_keyboard_for_edit ? I18n::T("修改这条计划")
+                                                 : I18n::T("输入一条计划"));
+    lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
+                                LV_PART_MAIN);
+    lv_obj_set_pos(title, 40, 26);
+    screen_make_input_passive(title);
+
+    // 输入框：圆角卡片
     lv_obj_t* ta = lv_textarea_create(overlay);
-    lv_obj_set_size(ta, 660, 120);
-    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 40);
+    lv_obj_set_pos(ta, 40, 78);
+    lv_obj_set_size(ta, 640, 96);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_max_length(ta, 60);
     lv_textarea_set_text(ta, initial != nullptr ? initial : "");
+    lv_textarea_set_placeholder_text(ta, I18n::T("例如：背 20 个单词"));
+    lv_obj_set_style_bg_color(ta, lv_color_hex(0x16203A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(ta, 22, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ta, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(ta, lv_color_hex(0x2C3A55), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(ta, 18, LV_PART_MAIN);
     lv_obj_set_style_text_font(ta, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ta, lv_color_hex(kColorText), LV_PART_MAIN);
+    lv_obj_set_style_text_color(
+        ta, lv_color_hex(kColorSubtle),
+        LV_PART_MAIN | static_cast<lv_part_t>(LV_PART_TEXTAREA_PLACEHOLDER));
 
+    // 取消 / 确定 胶囊按钮
+    lv_obj_t* cancel = MakeButton(overlay, 40, 196, 200, 64,
+                                  I18n::T("取消"), 0x334155, OnKeyboardCancel);
+    lv_obj_set_style_radius(cancel, 32, LV_PART_MAIN);
+    lv_obj_t* ok = MakeButton(overlay, 480, 196, 200, 64,
+                              I18n::T("确定"), kColorAccent, nullptr);
+    lv_obj_set_style_radius(ok, 32, LV_PART_MAIN);
+    lv_obj_add_event_cb(
+        ok,
+        [](lv_event_t* event) {
+            SubmitKeyboardInput(
+                static_cast<lv_obj_t*>(lv_event_get_user_data(event)));
+        },
+        LV_EVENT_CLICKED, ta);
+
+    // 键盘：底部满宽，配色跟页面一致
     lv_obj_t* kb = lv_keyboard_create(overlay);
-    lv_obj_set_size(kb, 720, 360);
-    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_pos(kb, 0, 288);
+    lv_obj_set_size(kb, 720, 432);
+    lv_obj_set_style_bg_color(kb, lv_color_hex(0x0E1526), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(kb, 0, LV_PART_MAIN);
+    lv_obj_set_style_text_font(kb, &font_puhui_20_4, LV_PART_MAIN);
     lv_keyboard_set_textarea(kb, ta);
     lv_obj_add_event_cb(kb, OnKeyboardReady, LV_EVENT_READY, ta);
     lv_obj_add_event_cb(kb, OnKeyboardCancel, LV_EVENT_CANCEL, nullptr);
-    screen_swipe_back_ignore(overlay, true);
 }
 
 void OnTypeClicked(lv_event_t* /*event*/) {
