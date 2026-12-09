@@ -138,6 +138,8 @@ public:
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     bool PushPcmToPlaybackQueue(const int16_t* pcm, size_t samples, uint32_t generation = 0);
+    // 直接播放一段 PCM（用于本地提示音/算法输出等，绕过解码队列）
+    void PlayPcm(const int16_t* data, size_t samples, int sample_rate);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void AbortPlaybackGeneration();
     void ClearPlaybackQueue();
