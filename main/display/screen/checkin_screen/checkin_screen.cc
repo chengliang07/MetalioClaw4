@@ -649,7 +649,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 100, 50);
+    lv_obj_set_pos(title, 100, 34);  // 与返回键垂直居中
     screen_make_input_passive(title);
 
     s_ui.period = lv_label_create(screen);

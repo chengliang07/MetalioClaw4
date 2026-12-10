@@ -1235,7 +1235,7 @@ void RebuildList() {
         const std::string title_text = TruncateForWidth(item.title, 40);
         lv_label_set_text(title, title_text.c_str());
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(title, 92, 14);
+        lv_obj_set_pos(title, 100, 34);  // 与返回键垂直居中
         lv_obj_set_width(title, 430);
         lv_obj_set_style_text_font(title, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(

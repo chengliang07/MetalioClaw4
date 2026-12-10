@@ -1098,7 +1098,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
+    // 统一：标题左对齐，与返回键垂直居中（AGENTS 720x720 规则）
+    lv_obj_set_pos(title, 100, 34);
     screen_make_input_passive(title);
 
     MakeButton(screen, 592, 42, 108, 56, I18n::T("刷新"), 0x1E2A45,
