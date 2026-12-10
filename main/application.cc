@@ -12,6 +12,8 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include <esp_netif_sntp.h>
+#include <esp_wifi.h>
 
 #include <cstring>
 #include <atomic>
@@ -1226,7 +1228,25 @@ void Application::Reboot(const char* reason) {
     audio_service_.Stop();
 
     // 等待背光渐暗（SetBrightness 约 5ms/级）后再重启
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    // 重启前把网络栈和 NVS 写队列停干净。
+    // 真机崩溃现场（2026-12-10 添加 WiFi 后）：
+    //   network config done -> Rebooting -> esp_restart
+    //   -> Cache_WriteBack_All 里 Store access fault, MTVAL=0x3ff1009c
+    // 本机代码跑在 PSRAM XIP 上（CONFIG_SPIRAM_XIP_FROM_PSRAM=y），
+    // 刚连上 WiFi 时 WiFi 栈/PBUF 仍活跃，cache 回写会撞到异常映射。
+    {
+        wifi_mode_t mode = WIFI_MODE_NULL;
+        if (esp_wifi_get_mode(&mode) == ESP_OK && mode != WIFI_MODE_NULL) {
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(120));
+            esp_wifi_stop();
+            ESP_LOGI(TAG, "wifi stopped before restart");
+        }
+    }
+    esp_netif_sntp_deinit();
+    Settings::Flush(2000);
+
     esp_restart();
 }
 
