@@ -1539,7 +1539,7 @@ void BuildMenu() {
 
     lv_obj_t* panel = lv_obj_create(overlay);
     lv_obj_remove_style_all(panel);
-    lv_obj_set_size(panel, 560, 392);
+    lv_obj_set_size(panel, 560, 300);
     lv_obj_center(panel);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x141C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_MAIN);
@@ -1552,10 +1552,10 @@ void BuildMenu() {
 
     // 格子放大：图标区更好点中（原来 150x136 偏小，容易点空）。
     constexpr int32_t kCellW = 176;
-    constexpr int32_t kCellH = 168;
+    constexpr int32_t kCellH = 120;  // 图标 72 + 间距 6 + 文字 26，收紧空白
     constexpr int32_t kLeft = 16;
     // 上下留白对齐：格子上沿到面板顶 = 第二排文字到底边。
-    constexpr int32_t kTop = 28;
+    constexpr int32_t kTop = 24;
     for (int i = 0; i < 6; ++i) {
         const int col = i % 3;
         const int row = i / 3;
