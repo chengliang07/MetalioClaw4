@@ -13,6 +13,25 @@
 
 namespace {
 
+// 判断网络是否就绪：默认 netif 存在且已拿到 IP。
+// 不能用 esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")：
+// 本机 WiFi 走 ESP32-C5 协处理器（esp_hosted），station 网卡的 key 不是这个名字，
+// 用它会让轮询永远失败，截图服务永远不启动。
+bool NetworkReady() {
+    esp_netif_t* def = esp_netif_get_default_netif();
+    if (def == nullptr) {
+        return false;
+    }
+    esp_netif_ip_info_t ip = {};
+    if (esp_netif_get_ip_info(def, &ip) != ESP_OK) {
+        return false;
+    }
+    return ip.ip.addr != 0;
+}
+
+
+
+
 constexpr const char* TAG = "Screenshot";
 
 int s_listen_fd = -1;
@@ -152,7 +171,7 @@ void HandleClient(int fd) {
 
 // 打印 WiFi 当前 IP，方便直接拼出截图 URL。
 void LogDeviceIp() {
-    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t* netif = esp_netif_get_default_netif();
     if (netif == nullptr) {
         return;
     }
@@ -223,13 +242,8 @@ void ScreenshotServer::Start(int port) {
         [](void* arg) {
             const int p = static_cast<int>(reinterpret_cast<intptr_t>(arg));
             for (int i = 0; i < 900; ++i) {  // 最多等 90 秒
-                esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-                if (netif != nullptr) {
-                    esp_netif_ip_info_t ip = {};
-                    if (esp_netif_get_ip_info(netif, &ip) == ESP_OK &&
-                        ip.ip.addr != 0) {
-                        break;
-                    }
+                if (NetworkReady()) {
+                    break;
                 }
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
