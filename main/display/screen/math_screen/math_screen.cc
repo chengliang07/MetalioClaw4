@@ -58,6 +58,22 @@ enum class Phase : uint8_t {
     Done,
 };
 
+
+// 双声道麦克风返回的是 L/R 交错数据，直接当单声道写进 WAV 会导致播放慢一倍，
+// 这里只保留左声道（与 AI 生图页一致）。
+void KeepLeftChannelOnly(std::vector<int16_t>& samples) {
+    if (samples.size() < 2) {
+        return;
+    }
+    const size_t mono_count = samples.size() / 2;
+    for (size_t i = 0, j = 0; i < mono_count; ++i, j += 2) {
+        samples[i] = samples[j];
+    }
+    samples.resize(mono_count);
+}
+
+void KEEP_LEFT_CHANNEL_ANCHOR() {}
+
 struct Ui {
     lv_obj_t* screen = nullptr;
     lv_obj_t* list_page = nullptr;
@@ -724,6 +740,12 @@ void StartRecording() {
                         vTaskDelay(pdMS_TO_TICKS(5));
                         continue;
                     }
+                    AudioCodec* codec =
+                        Board::GetInstance().GetAudioCodec();
+                    if (codec != nullptr &&
+                        codec->input_channels() == 2) {
+                        KeepLeftChannelOnly(frame);
+                    }
                     const size_t bytes = frame.size() * sizeof(int16_t);
                     if (written + bytes > kMaxRecordBytes) {
                         break;
@@ -1062,7 +1084,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     s_phase = Phase::List;
     ESP_LOGI(TAG, "create: begin");
 
-    lv_obj_t* back = MakeButton(screen, 16, 20, 72, 72, "", 0x1E2A45,
+    lv_obj_t* back = MakeButton(screen, 16, 36, 72, 72, "", 0x1E2A45,
                                 OnBackClicked);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -1076,10 +1098,10 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
     screen_make_input_passive(title);
 
-    MakeButton(screen, 592, 26, 108, 56, I18n::T("刷新"), 0x1E2A45,
+    MakeButton(screen, 592, 42, 108, 56, I18n::T("刷新"), 0x1E2A45,
                OnRefreshClicked);
 
     ESP_LOGI(TAG, "create: header done");
@@ -1087,8 +1109,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     // ---- 列表页 ----
     s_ui.list_page = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list_page);
-    lv_obj_set_pos(s_ui.list_page, 0, 92);
-    lv_obj_set_size(s_ui.list_page, kPanelSize, 560);
+    lv_obj_set_pos(s_ui.list_page, 0, 108);
+    lv_obj_set_size(s_ui.list_page, kPanelSize, 544);
     lv_obj_set_style_bg_opa(s_ui.list_page, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_remove_flag(s_ui.list_page, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1121,8 +1143,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     // ---- 详情页 ----
     s_ui.detail_page = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.detail_page);
-    lv_obj_set_pos(s_ui.detail_page, 0, 92);
-    lv_obj_set_size(s_ui.detail_page, kPanelSize, 620);
+    lv_obj_set_pos(s_ui.detail_page, 0, 108);
+    lv_obj_set_size(s_ui.detail_page, kPanelSize, 604);
     lv_obj_set_style_bg_opa(s_ui.detail_page, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_remove_flag(s_ui.detail_page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN);

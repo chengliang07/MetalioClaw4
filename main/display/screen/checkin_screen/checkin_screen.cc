@@ -637,7 +637,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     s_ui.screen = screen;
     s_return_screen = return_screen;
 
-    lv_obj_t* back = MakeHeaderButton(screen, 20, 18, 64, 64);
+    lv_obj_t* back = MakeHeaderButton(screen, 20, 34, 64, 64);
     lv_obj_add_event_cb(back, OnBackClicked, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* back_icon = lv_image_create(back);
     lv_image_set_src(back_icon, "A:ic_app_back.spng");
@@ -649,7 +649,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 100, 34);
+    lv_obj_set_pos(title, 100, 50);
     screen_make_input_passive(title);
 
     s_ui.period = lv_label_create(screen);
@@ -661,13 +661,13 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.period, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.period, LV_ALIGN_TOP_MID, 0, 72);
+    lv_obj_align(s_ui.period, LV_ALIGN_TOP_MID, 0, 88);
     screen_make_input_passive(s_ui.period);
 
     lv_obj_t* refresh = lv_button_create(screen);
     lv_obj_remove_style_all(refresh);
     lv_obj_set_size(refresh, 104, 52);
-    lv_obj_set_pos(refresh, 596, 24);
+    lv_obj_set_pos(refresh, 596, 40);
     lv_obj_set_style_bg_color(refresh, lv_color_hex(0x1E2A45), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(refresh, 16, LV_PART_MAIN);
@@ -686,8 +686,8 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 52, 106);
-    lv_obj_set_size(s_ui.list, 616, 452);
+    lv_obj_set_pos(s_ui.list, 52, 122);
+    lv_obj_set_size(s_ui.list, 616, 436);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);

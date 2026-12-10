@@ -10,6 +10,7 @@
 #include <freertos/task.h>
 
 #include <lwip/sockets.h>
+#include "display/screenshot_server.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -332,5 +333,7 @@ extern "C" void app_main(void)
 
     // Launch the application
     auto& app = Application::GetInstance();
+    // 调试用：局域网 GET http://<device-ip>:8080/shot.bmp 取当前屏幕
+    ScreenshotServer::Start(8080);
     app.Start();
 }

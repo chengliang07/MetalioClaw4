@@ -36,6 +36,22 @@ constexpr uint32_t kColorSubtle = 0x94A3B8;
 constexpr uint32_t kColorAccent = 0x60A5FA;
 constexpr uint32_t kColorDone = 0x34D399;
 
+
+// 双声道麦克风返回的是 L/R 交错数据，直接当单声道写进 WAV 会导致播放慢一倍，
+// 这里只保留左声道（与 AI 生图页一致）。
+void KeepLeftChannelOnly(std::vector<int16_t>& samples) {
+    if (samples.size() < 2) {
+        return;
+    }
+    const size_t mono_count = samples.size() / 2;
+    for (size_t i = 0, j = 0; i < mono_count; ++i, j += 2) {
+        samples[i] = samples[j];
+    }
+    samples.resize(mono_count);
+}
+
+void KEEP_LEFT_CHANNEL_ANCHOR() {}
+
 struct Ui {
     lv_obj_t* screen = nullptr;
     lv_obj_t* list = nullptr;
@@ -1088,6 +1104,12 @@ void StartVoiceRecord() {
                         vTaskDelay(pdMS_TO_TICKS(5));
                         continue;
                     }
+                    AudioCodec* codec =
+                        Board::GetInstance().GetAudioCodec();
+                    if (codec != nullptr &&
+                        codec->input_channels() == 2) {
+                        KeepLeftChannelOnly(frame);
+                    }
                     const size_t bytes = frame.size() * sizeof(int16_t);
                     if (written + bytes > kVoiceMaxBytes) {
                         break;
@@ -1275,7 +1297,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     s_return_screen = return_screen;
     s_period = "day";
 
-    lv_obj_t* back = MakeButton(screen, 20, 18, 64, 64, "", 0x1E2A45,
+    lv_obj_t* back = MakeButton(screen, 20, 34, 64, 64, "", 0x1E2A45,
                                 OnBackClicked);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -1289,20 +1311,20 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 100, 34);
+    lv_obj_set_pos(title, 100, 50);
     screen_make_input_passive(title);
 
-    s_ui.day_btn = MakeButton(screen, 448, 26, 104, 52, I18n::T("今日"),
+    s_ui.day_btn = MakeButton(screen, 448, 42, 104, 52, I18n::T("今日"),
                               kColorAccent, OnDayClicked);
-    s_ui.week_btn = MakeButton(screen, 564, 26, 104, 52, I18n::T("本周"),
+    s_ui.week_btn = MakeButton(screen, 564, 42, 104, 52, I18n::T("本周"),
                                0x1E2A45, OnWeekClicked);
     lv_obj_set_style_radius(s_ui.day_btn, 26, LV_PART_MAIN);
     lv_obj_set_style_radius(s_ui.week_btn, 26, LV_PART_MAIN);
 
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 52, 104);
-    lv_obj_set_size(s_ui.list, 616, 428);
+    lv_obj_set_pos(s_ui.list, 52, 120);
+    lv_obj_set_size(s_ui.list, 616, 412);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
