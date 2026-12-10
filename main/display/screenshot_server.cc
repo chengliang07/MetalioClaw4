@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "home_screen/home_screen.h"
 #include "lvgl.h"
 
 namespace {
@@ -157,7 +158,26 @@ void HandleClient(int fd) {
     if (n <= 0) {
         return;
     }
-    if (std::strncmp(request, "GET /shot.bmp", 13) == 0) {
+    if (std::strncmp(request, "GET /open", 9) == 0) {
+        // 调试用：GET /open?id=checkin 切换页面，便于远程逐页截图验收 UI
+        const char* q = std::strstr(request, "id=");
+        if (q != nullptr) {
+            char id[32] = {};
+            size_t k = 0;
+            q += 3;
+            while (*q != '\0' && *q != ' ' && *q != '&' && *q != '\r' &&
+                   k + 1 < sizeof(id)) {
+                id[k++] = *q++;
+            }
+            if (k > 0) {
+                ESP_LOGI(TAG, "debug open module: %s", id);
+                HomeScreen::RequestOpenModuleById(id);
+                SendText(fd, 200, "OK", "opening");
+                return;
+            }
+        }
+        SendText(fd, 400, "Bad Request", "usage: /open?id=<module>");
+    } else if (std::strncmp(request, "GET /shot.bmp", 13) == 0) {
         ServeScreenshot(fd);
     } else if (std::strncmp(request, "GET / ", 6) == 0 ||
                std::strncmp(request, "GET /\r", 6) == 0 ||
