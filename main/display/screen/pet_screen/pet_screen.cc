@@ -884,10 +884,8 @@ void SetState(const PetState& state) {
     s_state = state;
     s_has_state = true;
 
-    const PetMood mood = state.dormant
-                             ? PetMood::Sleep
-                             : state.satiety < 30 ? PetMood::Think
-                                                  : PetMood::Idle;
+    // 饿肚子不要用"思考"脸——那个表情瞳孔偏一侧，看着像斜眼。
+    const PetMood mood = state.dormant ? PetMood::Sleep : PetMood::Idle;
     const bool mood_changed = mood != s_base_mood;
     s_base_mood = mood;
     if (state.stage != s_stage) {
@@ -1181,7 +1179,7 @@ void PlayYawn(bool sleep_after) {
     }
     s_sleep_after_yawn = sleep_after;
     s_yawn_step = 0;
-    s_yawn_timer = lv_timer_create(OnYawnTick, 320, nullptr);
+    s_yawn_timer = lv_timer_create(OnYawnTick, 560, nullptr);
 }
 
 // 伸懒腰：两只手平举，身体跟着拔高。
@@ -1297,7 +1295,7 @@ void OnWanderTick(lv_timer_t* /*timer*/) {
     }
     const uint32_t idle_ms = lv_tick_elaps(s_last_active_ms);
     const uint32_t roll = esp_random() % 100;
-    if (idle_ms > 45000 && roll < 25) {
+    if (idle_ms > 180000 && roll < 12) {
         SleepNow();
         return;
     }
@@ -1309,8 +1307,9 @@ void OnWanderTick(lv_timer_t* /*timer*/) {
         PlayWave();
         return;
     }
-    if (roll < 70) {
-        ApplyTransientFace(roll < 60 ? PetMood::Curious : PetMood::Think, 2600);
+    if (roll < 62) {
+        // 只给"好奇"（瞳孔居中）；"思考"会让眼睛偏到一侧，看着像斜眼。
+        ApplyTransientFace(PetMood::Curious, 2600);
     }
 }
 
