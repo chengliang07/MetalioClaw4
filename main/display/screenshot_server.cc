@@ -16,6 +16,7 @@ namespace {
 constexpr const char* TAG = "Screenshot";
 
 int s_listen_fd = -1;
+bool s_start_task_spawned = false;
 
 void PutLE16(uint8_t* p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v & 0xFF);
@@ -179,9 +180,8 @@ void ServerTask(void* /*arg*/) {
     }
 }
 
-}  // namespace
 
-void ScreenshotServer::Start(int port) {
+void StartSocket(int port) {
     if (s_listen_fd >= 0) {
         return;
     }
@@ -206,4 +206,37 @@ void ScreenshotServer::Start(int port) {
     }
     xTaskCreate(ServerTask, "shot_srv", 6144, nullptr, 2, nullptr);
     ESP_LOGI(TAG, "screenshot server on port %d", port);
+}
+
+}  // namespace
+
+// 截图服务只用于调试：必须等 lwIP/tcpip 就绪后再创建 socket。
+// 否则 socket() 会在 tcpip_send_msg_wait_sem 里断言（Invalid mbox），
+// 开机阶段触发会直接进入重启循环。
+// 真机事故：2026-12-10 固件 7f2357a，main.cc 开机即调用 Start(8080) 触发该断言。
+void ScreenshotServer::Start(int port) {
+    if (s_listen_fd >= 0 || s_start_task_spawned) {
+        return;
+    }
+    s_start_task_spawned = true;
+    xTaskCreate(
+        [](void* arg) {
+            const int p = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+            for (int i = 0; i < 900; ++i) {  // 最多等 90 秒
+                esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                if (netif != nullptr) {
+                    esp_netif_ip_info_t ip = {};
+                    if (esp_netif_get_ip_info(netif, &ip) == ESP_OK &&
+                        ip.ip.addr != 0) {
+                        break;
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            vTaskDelay(pdMS_TO_TICKS(1000));  // 让 tcpip 线程稳定
+            StartSocket(p);
+            vTaskDelete(nullptr);
+        },
+        "shot_start", 4096,
+        reinterpret_cast<void*>(static_cast<intptr_t>(port)), 3, nullptr);
 }
