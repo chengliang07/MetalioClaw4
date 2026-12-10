@@ -367,7 +367,7 @@ void BuildList() {
         const MathTask& task = s_tasks[i];
         lv_obj_t* card = lv_button_create(s_ui.list);
         lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, 648, 104);
+        lv_obj_set_size(card, 664, 104);
         lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF),
