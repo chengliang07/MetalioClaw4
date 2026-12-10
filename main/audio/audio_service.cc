@@ -897,10 +897,12 @@ void AudioService::PlayPcm(const int16_t* data, size_t samples,
     if (sample_rate != out_rate) {
         OpusResampler resampler;
         resampler.Configure(sample_rate, out_rate);
-        const size_t out_samples = static_cast<size_t>(samples) * out_rate /
-                                   static_cast<size_t>(sample_rate);
-        pcm.resize(out_samples);
+        const int out_samples =
+            resampler.GetOutputSamples(static_cast<int>(samples));
+        pcm.resize(static_cast<size_t>(out_samples));
         resampler.Process(data, static_cast<int>(samples), pcm.data());
+        ESP_LOGI(TAG, "PlayPcm resample %d->%d, %u -> %d samples", sample_rate,
+                 out_rate, static_cast<unsigned>(samples), out_samples);
     } else {
         pcm.assign(data, data + samples);
     }

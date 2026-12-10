@@ -211,55 +211,18 @@ bool PlanClient::Recognize(std::string wav, std::string& text,
         error = "没有可识别的录音";
         return false;
     }
-    std::lock_guard<std::mutex> lock(s_http_mutex);
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        error = "网络未连接";
-        return false;
-    }
-    std::lock_guard<std::mutex> gate(api_gate::Mutex());
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        error = "创建网络请求失败";
-        return false;
-    }
-    const std::string url = api::Url(api::kXiaozhiAsrWav);
-    http->SetTimeout(30000);
-    http->SetHeader("Accept", "*/*");
-    http->SetHeader("Connection", "close");
-    http->SetHeader("Content-Type", "application/octet-stream");
-    http->SetHeader("X-Device-Id", SystemInfo::GetMacAddress());
-    const size_t wav_bytes = wav.size();
-    http->SetContent(std::move(wav));
-    if (!http->Open("POST", url)) {
-        error = "连接识别服务失败";
+    std::string token;
+    if (!LoadDeviceToken(token, error)) {
         return false;
     }
     std::string body;
-    char chunk[1024];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取识别结果失败";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 64 * 1024) {
-            break;
-        }
-    }
-    const int status = http->GetStatusCode();
-    http->Close();
-    ESP_LOGI(TAG, "ASR %u bytes -> %d: %.160s",
-             static_cast<unsigned>(wav_bytes), status, body.c_str());
-    if (status < 200 || status >= 300) {
-        error = "识别服务返回 HTTP " + std::to_string(status);
+    int status = 0;
+    if (!HttpRequest("POST", "/api/device/v1/asr", token, "audio/wav",
+                     std::move(wav), body, status, error, kUploadTimeoutMs)) {
+        ESP_LOGW(TAG, "asr failed: %s", error.c_str());
         return false;
     }
+    ESP_LOGI(TAG, "POST /asr -> %d: %.160s", status, body.c_str());
     cJSON* root = cJSON_Parse(body.c_str());
     if (root == nullptr) {
         error = "识别结果格式错误";
@@ -276,7 +239,9 @@ bool PlanClient::Recognize(std::string wav, std::string& text,
     if (result == nullptr || result[0] == '\0') {
         result = JsonString(root, "result");
     }
-    text = result != nullptr ? result : "";
+    if (result != nullptr) {
+        text = result;
+    }
     cJSON_Delete(root);
     if (text.empty()) {
         error = "没听清，再说一次";
