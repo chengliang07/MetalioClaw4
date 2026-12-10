@@ -409,6 +409,33 @@ bool ends_sentence(const char* text) {
 }
 
 // 合并连续换行/空白，避免流式分片在气泡里留下空行。
+// 打断时同一段开头音频可能被转写两三遍（"hello hello hello world"）。
+// 纯 ASCII 文本里检测“开头前缀块连续重复”，折叠成一次。
+void collapse_repeated_head(std::string& text) {
+    for (int pass = 0; pass < 3; ++pass) {
+        for (unsigned char ch : text) {
+            if (ch >= 0x80) return;  // 含多字节字符时不动，避免截断半个汉字
+        }
+        const size_t n = text.size();
+        bool changed = false;
+        for (size_t k = 1; k * 2 <= n; ++k) {
+            size_t p = 0;
+            int reps = 0;
+            while (p + k <= n && text.compare(p, k, text, 0, k) == 0) {
+                p += k;
+                ++reps;
+            }
+            if (reps >= 2) {
+                std::string merged = text.substr(0, k) + text.substr(p);
+                text = std::move(merged);
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) return;
+    }
+}
+
 // ASR 偶尔把英文听成中文（已固定 language=en，仍会发生）。
 // 用来识别一段文本里是否含 CJK，避免中文快照覆盖已有英文。
 bool has_cjk(const std::string& text) {
@@ -694,6 +721,7 @@ bool post_ui(uint32_t session, State state, const char* status,
                         s_user_text += " ";
                         s_user_text += item->append;
                     }
+                    collapse_repeated_head(s_user_text);
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
                     resize_bubble(s_user_text_bubble, s_user_text_label,
                                   s_user_text.c_str(), true);
