@@ -225,6 +225,7 @@ void StartSocket(int port) {
     }
     xTaskCreate(ServerTask, "shot_srv", 6144, nullptr, 2, nullptr);
     ESP_LOGI(TAG, "screenshot server on port %d", port);
+    LogDeviceIp();  // 启动即打印可访问 URL，方便直接打开
 }
 
 }  // namespace
