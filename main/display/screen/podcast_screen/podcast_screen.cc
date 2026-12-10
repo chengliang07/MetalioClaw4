@@ -46,9 +46,9 @@ constexpr const char* TAG = "PodcastScreen";
 // 8~12KB 的栈会让 xTaskCreate 直接失败（表现为“创建播放请求失败”）。
 // 任务创建统一走 utils/psram_task.h 的 CreatePsramTask()。
 constexpr int32_t kPanelSize = 720;
-constexpr int32_t kListX = 20;
+constexpr int32_t kListX = 28;
 constexpr int32_t kListY = 104;
-constexpr int32_t kListWidth = 680;
+constexpr int32_t kListWidth = 664;
 constexpr int32_t kListHeight = 424;
 constexpr uint32_t kColorBg = 0x0B1020;
 constexpr uint32_t kColorBgBottom = 0x070B15;

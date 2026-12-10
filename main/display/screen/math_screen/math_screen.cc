@@ -1117,8 +1117,8 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.list = lv_obj_create(s_ui.list_page);
     lv_obj_remove_style_all(s_ui.list);
-    lv_obj_set_pos(s_ui.list, 20, 0);
-    lv_obj_set_size(s_ui.list, 680, 520);
+    lv_obj_set_pos(s_ui.list, 28, 0);
+    lv_obj_set_size(s_ui.list, 664, 520);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
