@@ -1138,7 +1138,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.detail_title);
 
-    lv_obj_t* problem_card = MakeCard(s_ui.detail_page, 30, 40, 660, 150);
+    lv_obj_t* problem_card = MakeCard(s_ui.detail_page, 30, 36, 660, 132);
     s_ui.problem = lv_label_create(problem_card);
     lv_label_set_text(s_ui.problem, "");
     lv_obj_set_width(s_ui.problem, 620);
@@ -1148,7 +1148,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.problem);
 
-    lv_obj_t* feedback_card = MakeCard(s_ui.detail_page, 30, 200, 660, 190);
+    lv_obj_t* feedback_card = MakeCard(s_ui.detail_page, 30, 178, 660, 168);
     s_ui.feedback = lv_label_create(feedback_card);
     lv_label_set_text(s_ui.feedback, "");
     lv_obj_set_width(s_ui.feedback, 620);
@@ -1161,7 +1161,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.attempts = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.attempts, "");
-    lv_obj_set_pos(s_ui.attempts, 30, 400);
+    lv_obj_set_pos(s_ui.attempts, 30, 354);
     lv_obj_set_style_text_font(s_ui.attempts, &font_puhui_20_4,
                                LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.attempts, lv_color_hex(kColorSubtle),
@@ -1170,7 +1170,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.rec_time = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.rec_time, "");
-    lv_obj_set_pos(s_ui.rec_time, 30, 396);
+    lv_obj_set_pos(s_ui.rec_time, 30, 382);
     lv_obj_set_width(s_ui.rec_time, 660);
     lv_obj_set_style_text_font(s_ui.rec_time, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.rec_time, lv_color_hex(kColorSubtle),
@@ -1179,15 +1179,15 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     screen_make_input_passive(s_ui.rec_time);
 
-    s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 424, 220, 92,
+    s_ui.record_btn = MakeButton(s_ui.detail_page, 250, 408, 220, 88,
                                  I18n::T("开始讲题"), kColorRecord,
                                  OnRecordClicked);
-    s_ui.cancel_btn = MakeButton(s_ui.detail_page, 40, 560, 196, 68,
+    s_ui.cancel_btn = MakeButton(s_ui.detail_page, 40, 526, 196, 66,
                                  I18n::T("取消重录"), 0x334155,
                                  OnCancelClicked);
-    s_ui.replay_btn = MakeButton(s_ui.detail_page, 262, 560, 196, 68,
+    s_ui.replay_btn = MakeButton(s_ui.detail_page, 262, 526, 196, 66,
                                  I18n::T("重听"), 0x2563EB, OnReplayClicked);
-    s_ui.upload_btn = MakeButton(s_ui.detail_page, 484, 560, 196, 68,
+    s_ui.upload_btn = MakeButton(s_ui.detail_page, 484, 526, 196, 66,
                                  I18n::T("确认上传"), kColorAccent,
                                  OnUploadClicked);
     SetButtonHidden(s_ui.cancel_btn, true);
@@ -1195,7 +1195,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     SetButtonHidden(s_ui.replay_btn, true);
 
     s_ui.level_bar = lv_bar_create(s_ui.detail_page);
-    lv_obj_set_pos(s_ui.level_bar, 150, 528);
+    lv_obj_set_pos(s_ui.level_bar, 150, 502);
     lv_obj_set_size(s_ui.level_bar, 420, 18);
     lv_bar_set_range(s_ui.level_bar, 0, 100);
     lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0x233252),
@@ -1210,7 +1210,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.status = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_pos(s_ui.status, 30, 648);
+    lv_obj_set_pos(s_ui.status, 30, 602);
     lv_obj_set_width(s_ui.status, 660);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
