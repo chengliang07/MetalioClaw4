@@ -20,4 +20,7 @@ public:
     // 语音触发的动作：stomp / bow / turn / hop / wave / stretch / sleep /
     // heart / wink。任意线程可调用，内部投递到 LVGL 线程执行。
     static void PlayMotionById(const char* motion);
+
+    // 调试用：打开"6 个丢"弹窗（远程截图验收 UI）
+    static void DebugOpenMenu();
 };

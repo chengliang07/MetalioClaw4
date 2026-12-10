@@ -1595,6 +1595,15 @@ void BuildMenu() {
     }
 }
 
+// 调试用：远程打开"6 个丢"弹窗（截图验收 UI 时用）
+void OpenMenuForDebug() {
+    if (s_ui.screen == nullptr) {
+        return;
+    }
+    BuildMenu();
+}
+
+
 void OnEggClicked(lv_event_t* /*event*/) {
     // 弹菜单前先停掉语音会话：唤醒态下会话占用比平时大，进应用前先释放。
     if (s_ui.menu == nullptr && s_voice_enabled) {
@@ -1630,7 +1639,9 @@ void BuildContent(lv_obj_t* screen) {
     s_ui.bubble_card = lv_obj_create(screen);
     lv_obj_t* bubble_card = s_ui.bubble_card;
     lv_obj_remove_style_all(bubble_card);
-    lv_obj_set_pos(bubble_card, 40, 624);
+    // 提示文字贴近猫头鹰：原来 624 与猫头鹰底部(约515)之间空了约 120px，
+    // 视觉上断开。上移到 556，间距约 40px。
+    lv_obj_set_pos(bubble_card, 40, 556);
     lv_obj_set_size(bubble_card, 640, 76);
     lv_obj_set_style_bg_opa(bubble_card, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(bubble_card, 0, LV_PART_MAIN);
@@ -1971,6 +1982,8 @@ void PetScreen::ClearText() {
     }
     SetSubtitle("", 0);
 }
+
+void PetScreen::DebugOpenMenu() { lv_async_call([](void*) { OpenMenuForDebug(); }, nullptr); }
 
 void PetScreen::PlayMotionById(const char* motion) {
     if (motion == nullptr) {

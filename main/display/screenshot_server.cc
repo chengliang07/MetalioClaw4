@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "home_screen/home_screen.h"
+#include "pet_screen/pet_screen.h"
 #include "lvgl.h"
 
 namespace {
@@ -158,7 +159,11 @@ void HandleClient(int fd) {
     if (n <= 0) {
         return;
     }
-    if (std::strncmp(request, "GET /open", 9) == 0) {
+    if (std::strncmp(request, "GET /menu", 9) == 0) {
+        // 调试用：打开"一丢"的 6 个丢弹窗，便于截图验收
+        PetScreen::DebugOpenMenu();
+        SendText(fd, 200, "OK", "menu");
+    } else if (std::strncmp(request, "GET /open", 9) == 0) {
         // 调试用：GET /open?id=checkin 切换页面，便于远程逐页截图验收 UI
         const char* q = std::strstr(request, "id=");
         if (q != nullptr) {
