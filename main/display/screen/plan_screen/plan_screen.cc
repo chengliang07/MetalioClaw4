@@ -1297,7 +1297,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     s_return_screen = return_screen;
     s_period = "day";
 
-    lv_obj_t* back = MakeButton(screen, 20, 34, 64, 64, "", 0x1E2A45,
+    lv_obj_t* back = MakeButton(screen, 20, 18, 64, 64, "", 0x1E2A45,
                                 OnBackClicked);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -1311,12 +1311,12 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 100, 34);  // 与返回键垂直居中
+    lv_obj_set_pos(title, 100, 32);  // 文字中心 y=50
     screen_make_input_passive(title);
 
-    s_ui.day_btn = MakeButton(screen, 448, 42, 104, 52, I18n::T("今日"),
+    s_ui.day_btn = MakeButton(screen, 448, 24, 104, 52, I18n::T("今日"),
                               kColorAccent, OnDayClicked);
-    s_ui.week_btn = MakeButton(screen, 564, 42, 104, 52, I18n::T("本周"),
+    s_ui.week_btn = MakeButton(screen, 564, 24, 104, 52, I18n::T("本周"),
                                0x1E2A45, OnWeekClicked);
     lv_obj_set_style_radius(s_ui.day_btn, 26, LV_PART_MAIN);
     lv_obj_set_style_radius(s_ui.week_btn, 26, LV_PART_MAIN);

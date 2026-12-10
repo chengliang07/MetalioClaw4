@@ -1084,7 +1084,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     s_phase = Phase::List;
     ESP_LOGI(TAG, "create: begin");
 
-    lv_obj_t* back = MakeButton(screen, 16, 36, 72, 72, "", 0x1E2A45,
+    lv_obj_t* back = MakeButton(screen, 20, 18, 64, 64, "", 0x1E2A45,
                                 OnBackClicked);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -1099,10 +1099,10 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
     // 统一：标题左对齐，与返回键垂直居中（AGENTS 720x720 规则）
-    lv_obj_set_pos(title, 100, 34);
+    lv_obj_set_pos(title, 100, 32);
     screen_make_input_passive(title);
 
-    MakeButton(screen, 592, 42, 108, 56, I18n::T("刷新"), 0x1E2A45,
+    MakeButton(screen, 596, 24, 104, 52, I18n::T("刷新"), 0x1E2A45,
                OnRefreshClicked);
 
     ESP_LOGI(TAG, "create: header done");

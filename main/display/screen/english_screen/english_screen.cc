@@ -1456,8 +1456,8 @@ void OnScreenUnloaded(lv_event_t* event) {
 void BuildHeader(lv_obj_t* screen) {
     lv_obj_t* back = lv_button_create(screen);
     lv_obj_remove_style_all(back);
-    lv_obj_set_size(back, 72, 72);
-    lv_obj_set_pos(back, 16, 22);
+    lv_obj_set_size(back, 64, 64);
+    lv_obj_set_pos(back, 20, 18);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(back, lv_color_hex(0xFFFFFF),
                               LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1477,7 +1477,7 @@ void BuildHeader(lv_obj_t* screen) {
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
     // 统一：标题左对齐，与返回键垂直居中
-    lv_obj_set_pos(title, 100, 34);
+    lv_obj_set_pos(title, 100, 32);
     screen_make_input_passive(title);
 }
 
@@ -1524,7 +1524,7 @@ lv_obj_t* EnglishScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.status, LV_TEXT_ALIGN_RIGHT,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.status, LV_ALIGN_TOP_RIGHT, -24, 60);
+    lv_obj_align(s_ui.status, LV_ALIGN_TOP_RIGHT, -24, 38);
     screen_make_input_passive(s_ui.status);
 
     s_bound_screen = screen;

@@ -637,7 +637,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     s_ui.screen = screen;
     s_return_screen = return_screen;
 
-    lv_obj_t* back = MakeHeaderButton(screen, 20, 34, 64, 64);
+    lv_obj_t* back = MakeHeaderButton(screen, 20, 18, 64, 64);  // 与标题同中心 y=50
     lv_obj_add_event_cb(back, OnBackClicked, LV_EVENT_CLICKED, nullptr);
     lv_obj_t* back_icon = lv_image_create(back);
     lv_image_set_src(back_icon, "A:ic_app_back.spng");
@@ -649,7 +649,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_set_pos(title, 100, 34);  // 与返回键垂直居中
+    lv_obj_set_pos(title, 100, 32);  // 文字中心 y=50，与返回键/刷新按钮同轴
     screen_make_input_passive(title);
 
     s_ui.period = lv_label_create(screen);
@@ -667,7 +667,7 @@ lv_obj_t* CheckinScreen::Create(lv_obj_t* return_screen) {
     lv_obj_t* refresh = lv_button_create(screen);
     lv_obj_remove_style_all(refresh);
     lv_obj_set_size(refresh, 104, 52);
-    lv_obj_set_pos(refresh, 596, 40);
+    lv_obj_set_pos(refresh, 596, 24);  // 右侧按钮中心 y=50
     lv_obj_set_style_bg_color(refresh, lv_color_hex(0x1E2A45), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(refresh, 16, LV_PART_MAIN);

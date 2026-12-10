@@ -1235,7 +1235,7 @@ void RebuildList() {
         const std::string title_text = TruncateForWidth(item.title, 40);
         lv_label_set_text(title, title_text.c_str());
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(title, 100, 34);  // 与返回键垂直居中
+        lv_obj_set_pos(title, 100, 32);  // 文字中心 y=50
         lv_obj_set_width(title, 430);
         lv_obj_set_style_text_font(title, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_set_style_text_color(
@@ -1594,8 +1594,8 @@ void OnScreenUnloaded(lv_event_t* event) {
 void BuildHeader(lv_obj_t* screen) {
     lv_obj_t* back = lv_button_create(screen);
     lv_obj_remove_style_all(back);
-    lv_obj_set_size(back, 72, 72);
-    lv_obj_set_pos(back, 16, 22);
+    lv_obj_set_size(back, 64, 64);
+    lv_obj_set_pos(back, 20, 18);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(back, lv_color_hex(0xFFFFFF),
                               LV_PART_MAIN | LV_STATE_PRESSED);
