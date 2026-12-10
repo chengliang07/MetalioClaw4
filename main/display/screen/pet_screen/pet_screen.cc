@@ -1539,7 +1539,7 @@ void BuildMenu() {
 
     lv_obj_t* panel = lv_obj_create(overlay);
     lv_obj_remove_style_all(panel);
-    lv_obj_set_size(panel, 560, 324);
+    lv_obj_set_size(panel, 560, 304);
     lv_obj_center(panel);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x141C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_MAIN);
