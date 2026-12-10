@@ -955,6 +955,18 @@ void SetVoiceUi() {
     SetHidden(s_ui.cancel_btn, !preview);
     SetHidden(s_ui.replay_btn, !preview);
     SetHidden(s_ui.type_btn, !idle);
+
+    // 按阶段重排底部按钮，绝不允许互相压住（都是 x=52 起排）。
+    if (preview) {
+        lv_obj_set_pos(s_ui.say_btn, 380, 556);
+        lv_obj_set_size(s_ui.say_btn, 288, 84);
+    } else if (recording) {
+        lv_obj_set_pos(s_ui.say_btn, 52, 556);
+        lv_obj_set_size(s_ui.say_btn, 616, 84);
+    } else {
+        lv_obj_set_pos(s_ui.say_btn, 52, 556);
+        lv_obj_set_size(s_ui.say_btn, 300, 84);
+    }
     lv_obj_set_style_bg_color(
         s_ui.say_btn,
         lv_color_hex(recording ? 0xDC2626 : kColorAccent), LV_PART_MAIN);
