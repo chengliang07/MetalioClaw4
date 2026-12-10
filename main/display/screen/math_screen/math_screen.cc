@@ -58,6 +58,22 @@ enum class Phase : uint8_t {
     Done,
 };
 
+
+// 双声道麦克风返回的是 L/R 交错数据，直接当单声道写进 WAV 会导致播放慢一倍，
+// 这里只保留左声道（与 AI 生图页一致）。
+void KeepLeftChannelOnly(std::vector<int16_t>& samples) {
+    if (samples.size() < 2) {
+        return;
+    }
+    const size_t mono_count = samples.size() / 2;
+    for (size_t i = 0, j = 0; i < mono_count; ++i, j += 2) {
+        samples[i] = samples[j];
+    }
+    samples.resize(mono_count);
+}
+
+void KEEP_LEFT_CHANNEL_ANCHOR() {}
+
 struct Ui {
     lv_obj_t* screen = nullptr;
     lv_obj_t* list_page = nullptr;
@@ -723,6 +739,12 @@ void StartRecording() {
                                           kSamplesPerFrame)) {
                         vTaskDelay(pdMS_TO_TICKS(5));
                         continue;
+                    }
+                    AudioCodec* codec =
+                        Board::GetInstance().GetAudioCodec();
+                    if (codec != nullptr &&
+                        codec->input_channels() == 2) {
+                        KeepLeftChannelOnly(frame);
                     }
                     const size_t bytes = frame.size() * sizeof(int16_t);
                     if (written + bytes > kMaxRecordBytes) {
