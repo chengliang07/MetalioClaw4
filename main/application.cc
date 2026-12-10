@@ -711,8 +711,6 @@ void Application::Start() {
                 };
                 static const MotionKeyword kMotionKeywords[] = {
                     {"跺跺脚", "stomp"}, {"跺脚", "stomp"}, {"跺个脚", "stomp"},
-                    {"弯个腰", "bow"},   {"弯腰", "bow"},  {"鞠躬", "bow"},
-                    {"转个圈", "turn"},  {"转一圈", "turn"}, {"转圈", "turn"},
                     {"跳一下", "hop"},   {"跳一跳", "hop"},
                     {"挥挥手", "wave"},  {"挥个手", "wave"},
                     {"伸懒腰", "stretch"},

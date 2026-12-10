@@ -1209,55 +1209,6 @@ void PlayStretch() {
     lv_anim_start(&anim);
 }
 
-// 低头弯腰：压扁一点 + 前倾，像鞠个躬。
-void PlayBow() {
-    lv_obj_t* body = s_ui.body;
-    if (body == nullptr || IsEggStage()) {
-        return;
-    }
-    lv_anim_delete(body, nullptr);
-    ResetBodyTransform();
-    lv_obj_set_style_transform_scale_y(body, s_body_scale_base * 80 / 100,
-                                       LV_PART_MAIN);
-
-    lv_anim_t anim;
-    lv_anim_init(&anim);
-    lv_anim_set_var(&anim, body);
-    lv_anim_set_user_data(&anim, body);
-    lv_anim_set_exec_cb(&anim, AnimSetRotation);
-    lv_anim_set_values(&anim, 0, 150);
-    lv_anim_set_duration(&anim, 280);
-    lv_anim_set_playback_duration(&anim, 380);
-    lv_anim_set_playback_delay(&anim, 320);
-    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
-    lv_anim_set_completed_cb(&anim, FinishMotion);
-    lv_anim_start(&anim);
-}
-
-// 左右转：横向压扁模拟转身，不整只翻过去。
-void PlayTurn() {
-    lv_obj_t* body = s_ui.body;
-    if (body == nullptr || IsEggStage()) {
-        return;
-    }
-    lv_anim_delete(body, nullptr);
-    ResetBodyTransform();
-
-    lv_anim_t anim;
-    lv_anim_init(&anim);
-    lv_anim_set_var(&anim, body);
-    lv_anim_set_user_data(&anim, body);
-    lv_anim_set_exec_cb(&anim, AnimSetScaleX);
-    lv_anim_set_values(&anim, s_body_scale_base,
-                       s_body_scale_base * 42 / 100);
-    lv_anim_set_duration(&anim, 260);
-    lv_anim_set_playback_duration(&anim, 300);
-    lv_anim_set_playback_delay(&anim, 120);
-    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
-    lv_anim_set_completed_cb(&anim, FinishMotion);
-    lv_anim_start(&anim);
-}
-
 // 随机互动：在舞台内左右走动、无聊时打盹、偶尔好奇/思考。
 void SleepNow() {
     s_has_transient = false;
@@ -1314,15 +1265,11 @@ void PlayRandomReaction() {
         WalkToRandom();
     } else if (roll < 40) {
         PlayPetRoll();       // 跳一下
-    } else if (roll < 52) {
+    } else if (roll < 58) {
         PlayWave();          // 一只手平举
-    } else if (roll < 62) {
-        PlayYawn(false);     // 打个哈欠
     } else if (roll < 74) {
-        PlayBow();           // 低头弯腰
-    } else if (roll < 86) {
-        PlayStretch();       // 两只手平举伸懒腰
-    } else if (roll < 92) {
+        PlayYawn(false);     // 打个哈欠
+    } else if (roll < 88) {
         ApplyTransientFace(PetMood::Heart, 1800);   // 爱心眼
         PlayPetRoll();
     } else if (roll < 97) {
@@ -2026,10 +1973,6 @@ void PetScreen::PlayMotionById(const char* motion) {
                 const std::string& m = *name;
                 if (m == "stomp") {
                     PlayStomp();
-                } else if (m == "bow") {
-                    PlayBow();
-                } else if (m == "turn") {
-                    PlayTurn();
                 } else if (m == "hop") {
                     PlayPetRoll();
                 } else if (m == "wave") {
