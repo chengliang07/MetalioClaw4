@@ -217,9 +217,13 @@ bool PlanClient::Recognize(std::string wav, std::string& text,
     }
     std::string body;
     int status = 0;
+    // 识别超时单独设 30s：接口没上线时不要让学生干等两分钟
     if (!HttpRequest("POST", "/api/device/v1/asr", token, "audio/wav",
-                     std::move(wav), body, status, error, kUploadTimeoutMs)) {
+                     std::move(wav), body, status, error, 30000)) {
         ESP_LOGW(TAG, "asr failed: %s", error.c_str());
+        if (error.find("连接") != std::string::npos) {
+            error = "识别服务连不上（可能还没开通）";
+        }
         return false;
     }
     ESP_LOGI(TAG, "POST /asr -> %d: %.160s", status, body.c_str());

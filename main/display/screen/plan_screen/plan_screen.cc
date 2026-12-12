@@ -76,7 +76,7 @@ enum class VoicePhase : uint8_t { Idle, Recording, Preview, Recognizing };
 
 constexpr int kVoiceSampleRate = 16000;
 constexpr int kVoiceFrameSamples = kVoiceSampleRate * 60 / 1000;
-constexpr int kVoiceMaxSeconds = 30;
+constexpr int kVoiceMaxSeconds = 20;
 constexpr size_t kVoiceMaxBytes =
     static_cast<size_t>(kVoiceSampleRate) * 2 * kVoiceMaxSeconds;
 
