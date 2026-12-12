@@ -161,6 +161,9 @@ std::atomic<bool> s_turn_started{false};
 std::atomic<uint32_t> s_ws_connected_ms{0};
 // UI 线程：上一次用户气泡更新的时间，用于把“同一句被拆成两轮”并回一条
 uint32_t s_last_user_update_ms = 0;
+// UI 线程：上一条 AI 气泡的文本与时间，用于拦截重复建气泡
+std::string s_last_assistant_text;
+uint32_t s_last_assistant_ms = 0;
 // 自动打招呼实测会卡住首轮（模型空回答），先关掉
 constexpr bool kAutoGreet = false;
 // 进页面后是否已经让 AI 打过招呼（每次进页面只打一次）
@@ -858,6 +861,17 @@ bool post_ui(uint32_t session, State state, const char* status,
                 item->append == "…") {
                 return;
             }
+            // AI 侧兜底：同一条内容在 15 秒内被再次要求建气泡，说明是重复投递，
+            // 直接跳过（屏幕上就不会出现两遍、三遍 AI 字幕）。
+            if (!is_user && !item->append.empty() && !s_last_assistant_text.empty() &&
+                now_ms() - s_last_assistant_ms < 15000 &&
+                (s_last_assistant_text == item->append ||
+                 s_last_assistant_text.rfind(item->append, 0) == 0 ||
+                 item->append.rfind(s_last_assistant_text, 0) == 0)) {
+                ESP_LOGW(TAG, "assistant dup skipped %u bytes",
+                         (unsigned)item->append.size());
+                return;
+            }
             lv_obj_t* row = lv_obj_create(s_chat);
             screen_strip_obj_chrome(row);
             lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
@@ -944,6 +958,8 @@ bool post_ui(uint32_t session, State state, const char* status,
                 s_assistant_row = row;
                 std::lock_guard<std::mutex> lock(s_text_mutex);
                 s_answer = item->append;
+                s_last_assistant_text = s_answer;
+                s_last_assistant_ms = now_ms();
                 if (item->close_assistant) {
                     s_text = nullptr;
                     s_text_bubble = nullptr;
