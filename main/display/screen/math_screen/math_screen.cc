@@ -38,7 +38,7 @@ constexpr size_t kMaxRecordBytes =
     static_cast<size_t>(kSampleRate) * kBytesPerSample * kMaxRecordSeconds;
 constexpr int kMinRecordMs = 800;
 constexpr int kMaxAttempts = 3;
-constexpr int kGradingPollMs = 2000;
+constexpr int kGradingPollMs = 1000;
 constexpr int kGradingTimeoutMs = 90000;
 
 constexpr uint32_t kColorBg = 0x0B1020;
@@ -924,7 +924,7 @@ void StartUpload() {
                     vTaskDelete(nullptr);
                     return;
                 }
-                s_phase_text = I18n::T("老师正在批改…");
+                s_phase_text = I18n::T("老师正在批改（约 10-30 秒）…");
                 // 上传成功后轮询批改结果，最多等 90 秒。
                 const int64_t start_us = esp_timer_get_time();
                 while (s_active.load(std::memory_order_relaxed) &&
