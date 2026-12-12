@@ -721,7 +721,15 @@ bool post_ui(uint32_t session, State state, const char* status,
                         s_user_text += " ";
                         s_user_text += item->append;
                     }
+                    const size_t before_len = s_user_text.size();
                     collapse_repeated_head(s_user_text);
+                    if (s_user_text.size() != before_len) {
+                        ESP_LOGW(TAG, "collapsed repeated head %u -> %u bytes",
+                                 (unsigned)before_len, (unsigned)s_user_text.size());
+                    }
+                    ESP_LOGI(TAG, "user snapshot %u bytes turn=%u text=\"%.40s\"",
+                             (unsigned)s_user_text.size(), (unsigned)item->turn,
+                             s_user_text.c_str());
                     lv_label_set_text(s_user_text_label, s_user_text.c_str());
                     resize_bubble(s_user_text_bubble, s_user_text_label,
                                   s_user_text.c_str(), true);
