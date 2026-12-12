@@ -184,6 +184,8 @@ bool s_bubble_reply = false;
 uint32_t s_reply_until_ms = 0;
 // 一丢说完话的时刻：之后如果一直没人接话，就回到唤醒提示。
 uint32_t s_speak_end_ms = 0;
+// 一丢说了"先歇着/有事再叫我"这类收尾话：说完就退出会话，不要继续听。
+bool s_exit_after_speech = false;
 
 
 // 语音对话：与聊天页/数字人页共用 Application 的唤醒词、协议与 TTS 播放链路，
@@ -724,6 +726,26 @@ PetMood ReactionFromText(const char* text) {
     return PetMood::Idle;
 }
 
+
+// 收尾话术：说了这些就表示本轮对话结束，不该再进"我在听"。
+bool TextSaysGoodbye(const char* text) {
+    static const char* kByeKeywords[] = {
+        "先不打扰", "不打扰了", "先歇", "先休息", "有事再", "有事随时",
+        "随时喊我", "先这样", "先聊到", "回头见", "再见", "拜拜",
+        "我休息一下", "需要我再叫我",
+    };
+    if (text == nullptr) {
+        return false;
+    }
+    const std::string haystack(text);
+    for (const char* keyword : kByeKeywords) {
+        if (haystack.find(keyword) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void NoteAssistantText(const char* text) {
     if (text == nullptr || text[0] == '\0') {
         return;
@@ -763,12 +785,20 @@ void RefreshVoiceUi() {
     ApplyFace(VoiceMood());
     if (prev == kDeviceStateSpeaking && state != kDeviceStateSpeaking) {
         s_speak_end_ms = lv_tick_get();
+        if (s_exit_after_speech) {
+            s_exit_after_speech = false;
+            if (state == kDeviceStateListening) {
+                ESP_LOGI(TAG, "exit session after closing phrase");
+                app.StopListening();
+            }
+        }
     }
     if (prev == kDeviceStateSpeaking && state != kDeviceStateSpeaking &&
         s_has_pending_reaction) {
         // 回答说完了，按回答内容做一个 3 秒左右的表情反应。
         ApplyTransientFace(s_pending_reaction, 3200);
         s_has_pending_reaction = false;
+        s_exit_after_speech = false;
     }
     UpdateBubble();
     ESP_LOGI(TAG, "voice state -> %d", static_cast<int>(state));
@@ -1937,6 +1967,11 @@ void PetScreen::ShowAssistantText(const char* text) {
     s_bubble_reply = true;
     s_reply_until_ms = lv_tick_get() + 9000;
     s_last_active_ms = lv_tick_get();
+    // 说了"先歇着/有事再叫我"这类话：本轮说完就退出，不要再进聆听。
+    if (TextSaysGoodbye(text)) {
+        s_exit_after_speech = true;
+        ESP_LOGI(TAG, "closing phrase detected, will exit after speech");
+    }
     // 回答内容决定说话结束后播哪个表情（开心 / 好奇 / 思考 / 庆祝 / 犯困）。
     NoteAssistantText(text);
 }
