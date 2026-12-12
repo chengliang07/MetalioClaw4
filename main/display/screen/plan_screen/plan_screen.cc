@@ -974,14 +974,15 @@ void SetVoiceUi() {
 
     // 按阶段重排底部按钮，绝不允许互相压住（都是 x=52 起排）。
     if (preview) {
-        lv_obj_set_pos(s_ui.say_btn, 380, 556);
-        lv_obj_set_size(s_ui.say_btn, 288, 84);
-    } else if (recording) {
-        lv_obj_set_pos(s_ui.say_btn, 52, 556);
-        lv_obj_set_size(s_ui.say_btn, 616, 84);
+        // 取消 52-236 / 重听 252-436 / 识别并保存 452-668
+        lv_obj_set_pos(s_ui.say_btn, 452, 528);
+        lv_obj_set_size(s_ui.say_btn, 216, 96);
+    } else if (recording || s_voice_phase == VoicePhase::Recognizing) {
+        lv_obj_set_pos(s_ui.say_btn, 52, 528);
+        lv_obj_set_size(s_ui.say_btn, 616, 96);
     } else {
-        lv_obj_set_pos(s_ui.say_btn, 52, 556);
-        lv_obj_set_size(s_ui.say_btn, 300, 84);
+        lv_obj_set_pos(s_ui.say_btn, 52, 528);
+        lv_obj_set_size(s_ui.say_btn, 296, 96);
     }
     lv_obj_set_style_bg_color(
         s_ui.say_btn,
@@ -1227,6 +1228,10 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                 std::unique_ptr<VoiceAsrResult> resolved(
                     static_cast<VoiceAsrResult*>(data));
                 s_voice_busy.store(false, std::memory_order_release);
+                if (s_ui.rec_tick != nullptr) {
+                    lv_timer_delete(s_ui.rec_tick);
+                    s_ui.rec_tick = nullptr;
+                }
                 if (!resolved->ok) {
                     s_voice_phase = VoicePhase::Preview;
                     SetVoiceUi();
@@ -1245,6 +1250,18 @@ void PostVoiceAsr(VoiceAsrResult* result) {
     }
 }
 
+void OnRecognizeTick(lv_timer_t* /*timer*/) {
+    if (!s_active.load(std::memory_order_relaxed) ||
+        s_voice_phase != VoicePhase::Recognizing) {
+        return;
+    }
+    const uint32_t elapsed = lv_tick_elaps(s_voice_start_ms) / 1000;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s %us", I18n::T("正在识别"),
+                  static_cast<unsigned>(elapsed));
+    SetStatus(buf);
+}
+
 void StartVoiceRecognize() {
     if (s_voice_wav.empty()) {
         SetStatus(I18n::T("没有可识别的录音"));
@@ -1254,8 +1271,12 @@ void StartVoiceRecognize() {
         return;
     }
     s_voice_phase = VoicePhase::Recognizing;
+    s_voice_start_ms = lv_tick_get();
     SetVoiceUi();
     SetStatus(I18n::T("正在识别…"));
+    if (s_ui.rec_tick == nullptr) {
+        s_ui.rec_tick = lv_timer_create(OnRecognizeTick, 500, nullptr);
+    }
     auto* context = new VoiceAsrResult{};
     context->wav = std::move(s_voice_wav);
     s_voice_wav.clear();
@@ -1324,7 +1345,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     s_ui.list = lv_obj_create(screen);
     lv_obj_remove_style_all(s_ui.list);
     lv_obj_set_pos(s_ui.list, 52, 120);
-    lv_obj_set_size(s_ui.list, 616, 412);
+    lv_obj_set_size(s_ui.list, 616, 336);
     lv_obj_set_style_bg_opa(s_ui.list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_ui.list, 12, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_ui.list, 0, LV_PART_MAIN);
@@ -1333,26 +1354,27 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);
 
     // 底部：说计划（录音→ASR）/ 文字输入；录音时显示时长与电平
-    s_ui.say_btn = MakeButton(screen, 52, 556, 300, 84,
+    // 底部主按钮：两枚等宽（296x96），间距 24，左右各留 52
+    s_ui.say_btn = MakeButton(screen, 52, 528, 296, 96,
                               I18n::T("说计划"), kColorAccent,
                               OnSayClicked);
-    lv_obj_set_style_radius(s_ui.say_btn, 26, LV_PART_MAIN);
-    s_ui.type_btn = MakeButton(screen, 368, 556, 300, 84,
+    lv_obj_set_style_radius(s_ui.say_btn, 28, LV_PART_MAIN);
+    s_ui.type_btn = MakeButton(screen, 372, 528, 296, 96,
                                I18n::T("文字输入"), 0x334155,
                                OnTypeClicked);
-    lv_obj_set_style_radius(s_ui.type_btn, 26, LV_PART_MAIN);
-    s_ui.cancel_btn = MakeButton(screen, 52, 556, 148, 84,
+    lv_obj_set_style_radius(s_ui.type_btn, 28, LV_PART_MAIN);
+    s_ui.cancel_btn = MakeButton(screen, 52, 528, 184, 96,
                                  I18n::T("取消"), 0x334155, OnCancelClicked);
-    lv_obj_set_style_radius(s_ui.cancel_btn, 26, LV_PART_MAIN);
-    s_ui.replay_btn = MakeButton(screen, 212, 556, 148, 84,
+    lv_obj_set_style_radius(s_ui.cancel_btn, 28, LV_PART_MAIN);
+    s_ui.replay_btn = MakeButton(screen, 252, 528, 184, 96,
                                  I18n::T("重听"), 0x2563EB, OnReplayClicked);
-    lv_obj_set_style_radius(s_ui.replay_btn, 26, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ui.replay_btn, 28, LV_PART_MAIN);
     SetHidden(s_ui.cancel_btn, true);
     SetHidden(s_ui.replay_btn, true);
 
     s_ui.rec_time = lv_label_create(screen);
     lv_label_set_text(s_ui.rec_time, "");
-    lv_obj_set_pos(s_ui.rec_time, 52, 500);
+    lv_obj_set_pos(s_ui.rec_time, 52, 464);
     lv_obj_set_width(s_ui.rec_time, 616);
     lv_obj_set_style_text_font(s_ui.rec_time, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.rec_time, lv_color_hex(kColorSubtle),
@@ -1363,8 +1385,8 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     SetHidden(s_ui.rec_time, true);
 
     s_ui.level_bar = lv_bar_create(screen);
-    lv_obj_set_pos(s_ui.level_bar, 152, 532);
-    lv_obj_set_size(s_ui.level_bar, 416, 16);
+    lv_obj_set_pos(s_ui.level_bar, 152, 496);
+    lv_obj_set_size(s_ui.level_bar, 416, 18);
     lv_bar_set_range(s_ui.level_bar, 0, 100);
     lv_obj_set_style_bg_color(s_ui.level_bar, lv_color_hex(0x233252),
                               LV_PART_MAIN);
@@ -1379,7 +1401,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     s_ui.status = lv_label_create(screen);
     lv_label_set_text(s_ui.status, "");
     lv_obj_set_width(s_ui.status, 616);
-    lv_obj_set_pos(s_ui.status, 52, 664);
+    lv_obj_set_pos(s_ui.status, 52, 640);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.status, lv_color_hex(kColorSubtle),
