@@ -988,7 +988,9 @@ void PrefetchFirstPlayUrl() {
     }
     // 前 3 集都先取地址（串行）：点第 2、3 集时省掉 1~3 秒 /play 请求；
     // 点击会立刻取消剩余预取，不会和播放抢链路。
-    constexpr size_t kPrefetchCount = 3;
+    // 当前分类下能看到的节目全部先取地址（一般 4~6 集）：这样点任何一条都命中缓存，
+    // 不用在点击时等 /play。点击会立刻取消剩余预取，不会和播放抢链路。
+    constexpr size_t kPrefetchCount = 6;
     auto* arg = new PrefetchTaskArg{};
     arg->session = CurrentSession();
     arg->generation =
