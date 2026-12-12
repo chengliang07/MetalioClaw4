@@ -1641,7 +1641,7 @@ void BuildContent(lv_obj_t* screen) {
     lv_obj_remove_style_all(bubble_card);
     // 提示文字贴近猫头鹰：原来 624 与猫头鹰底部(约515)之间空了约 120px，
     // 视觉上断开。上移到 556，间距约 40px。
-    lv_obj_set_pos(bubble_card, 40, 556);
+    lv_obj_set_pos(bubble_card, 40, 596);  // 再下移 40px：原 556 离猫头鹰脚太近
     lv_obj_set_size(bubble_card, 640, 76);
     lv_obj_set_style_bg_opa(bubble_card, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(bubble_card, 0, LV_PART_MAIN);
