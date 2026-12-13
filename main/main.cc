@@ -10,6 +10,7 @@
 #include <freertos/task.h>
 
 #include <lwip/sockets.h>
+#include "device_warmup.h"
 #include "display/screenshot_server.h"
 #include <cstdarg>
 #include <cstdio>
@@ -304,5 +305,7 @@ extern "C" void app_main(void)
     auto& app = Application::GetInstance();
     // 调试用：局域网 GET http://<device-ip>:8080/shot.bmp 取当前屏幕
     ScreenshotServer::Start(8080);
+    // 联网后预热三个丢的设备接口，消掉云端冷启动
+    DeviceWarmup::Start();
     app.Start();
 }
