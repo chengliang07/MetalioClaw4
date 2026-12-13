@@ -559,6 +559,7 @@ void ShowCenteredMessage(const char* text, bool show_back_button,
                      I18n::T("返回任务"), kColorAccent,
                      OnBackToListClicked);
     }
+    screen_strip_shadows(s_ui.content);
 }
 
 void BuildTaskList() {
@@ -681,6 +682,8 @@ void BuildReview() {
         entry.correct_index >= 0 &&
         entry.correct_index < static_cast<int>(entry.options.size())) {
         BuildChoice();
+        // 主题给按钮自带向下投影，卡片里再套按钮会显得脏，整页统一清掉。
+        screen_strip_shadows(s_ui.content);
         StartAutoPronounce();
         return;
     }
@@ -742,6 +745,7 @@ void BuildReview() {
                  I18n::T("已经掌握"), kColorSuccess,
                  OnRememberedClicked);
     UpdateCard();
+    screen_strip_shadows(s_ui.content);
     StartAutoPronounce();
 }
 
@@ -782,7 +786,7 @@ void BuildChoice() {
     lv_obj_set_style_pad_all(s_ui.card, 0, LV_PART_MAIN);
 
     s_ui.card_label = lv_label_create(s_ui.card);
-    lv_obj_set_width(s_ui.card_label, kContentWidth - 200);
+    lv_obj_set_width(s_ui.card_label, kContentWidth - 72);
     lv_label_set_long_mode(s_ui.card_label, LV_LABEL_LONG_WRAP);
     lv_label_set_text(s_ui.card_label, entry.phrase.c_str());
     lv_obj_set_style_text_font(s_ui.card_label, &font_puhui_30_4,
@@ -792,12 +796,12 @@ void BuildChoice() {
     lv_obj_set_style_text_align(s_ui.card_label, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
     lv_obj_align(s_ui.card_label, LV_ALIGN_LEFT_MID, 20,
-                 entry.phonetic.empty() ? 0 : -16);
+                 entry.phonetic.empty() ? -8 : -26);
     screen_make_input_passive(s_ui.card_label);
 
     if (!entry.phonetic.empty()) {
         lv_obj_t* phonetic = lv_label_create(s_ui.card);
-        lv_obj_set_width(phonetic, kContentWidth - 200);
+        lv_obj_set_width(phonetic, kContentWidth - 72);
         lv_label_set_long_mode(phonetic, LV_LABEL_LONG_WRAP);
         lv_label_set_text(phonetic, entry.phonetic.c_str());
         lv_obj_set_style_text_font(phonetic, &font_puhui_20_4,
@@ -806,13 +810,14 @@ void BuildChoice() {
                                     LV_PART_MAIN);
         lv_obj_set_style_text_align(phonetic, LV_TEXT_ALIGN_CENTER,
                                     LV_PART_MAIN);
-        lv_obj_align(phonetic, LV_ALIGN_LEFT_MID, 20, 38);
+        lv_obj_align(phonetic, LV_ALIGN_LEFT_MID, 20, 26);
         screen_make_input_passive(phonetic);
     }
 
+    // 发音按钮放卡片底部居中：原来挤在右侧，和居中的词组/音标不对齐。
     const std::string pronounce_label =
         std::string(FONT_AWESOME_VOLUME_HIGH) + " " + I18n::T("发音");
-    CreateButton(s_ui.card, 526, 76, 92, 56, pronounce_label.c_str(),
+    CreateButton(s_ui.card, 245, 150, 150, 46, pronounce_label.c_str(),
                  kColorAccent, OnPronounceClicked);
 
     for (size_t i = 0; i < entry.options.size(); ++i) {

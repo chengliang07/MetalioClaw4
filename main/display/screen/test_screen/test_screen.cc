@@ -75,7 +75,7 @@ lv_obj_t* TestScreen::Create() {
     TestUiCreateMenuRow(body, I18n::T("屏幕测试"), OnScreenColorTestClicked);
     TestUiCreateMenuRow(body, I18n::T("触摸测试"), OnTouchPanelTestClicked);
 
-    TestUiStripShadows(scr);
+    screen_strip_shadows(scr);
 
     if (s_lifecycle_cb != nullptr) {
         screen_attach_lifecycle(scr, s_lifecycle_cb);

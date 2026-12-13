@@ -12,6 +12,11 @@ void screen_make_input_passive(lv_obj_t* obj);
 // from a generic container that we are using purely for layout.
 void screen_strip_obj_chrome(lv_obj_t* obj);
 
+// Recursively clear the drop shadow on `obj` and every descendant. LVGL's
+// default theme gives buttons a downward grey shadow; on pages that stack
+// cards inside cards it reads as one shadow nested in another.
+void screen_strip_shadows(lv_obj_t* obj);
+
 // Attach a right-swipe-to-back gesture to `scr`. When the user presses on
 // the screen and releases at least `kSwipeBackThreshold` px to the right
 // (with smaller vertical movement than horizontal), `on_back` is invoked.

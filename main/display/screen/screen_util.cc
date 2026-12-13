@@ -171,6 +171,16 @@ void screen_strip_obj_chrome(lv_obj_t* obj) {
     lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_OFF);
 }
 
+void screen_strip_shadows(lv_obj_t* obj) {
+    if (obj == nullptr) return;
+    lv_obj_set_style_shadow_width(obj, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
+    const uint32_t count = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < count; ++i) {
+        screen_strip_shadows(lv_obj_get_child(obj, i));
+    }
+}
+
 void screen_swipe_back_ignore(lv_obj_t* obj, bool recursive) {
     if (obj == nullptr) {
         return;
