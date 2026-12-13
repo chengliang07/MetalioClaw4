@@ -608,6 +608,15 @@ void AudioService::SetBargeInVad(bool enable, std::function<void()> on_detected,
     });
 }
 
+void AudioService::ClearBargeInPreroll() {
+    if (!wake_word_) {
+        return;
+    }
+    // TakeBargeInPreroll() 会把缓冲取空并返回；这里直接丢弃，
+    // 避免打断瞬间那段开头音频被再次送进编码队列（ASR 会转两遍）。
+    (void)wake_word_->TakeBargeInPreroll();
+}
+
 void AudioService::EnableWakeWordDetection(bool enable) {
     if (!wake_word_) {
         return;
