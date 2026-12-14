@@ -2408,6 +2408,9 @@ void OralScreen::Interrupt() {
     // 太大会把用户打断后说的头几个字一起吞掉。
     s_uplink_mute_until_ms.store(now_ms() + 120, std::memory_order_relaxed);
     clear_tx_queue();
+    // barge-in 预录缓冲里是打断前那 300ms 音频；不清掉会在恢复上行后再发一遍，
+    // ASR 就会把开头几个词转两遍、三遍（字幕开头重复的根因）。
+    audio.ClearBargeInPreroll();
     // 打断 = 新的一句：必须换 turn id，否则新转写会回填到上一条气泡里
     // （表现就是“点了打断，上一条字幕被改写”）。
     s_turn_started.store(false, std::memory_order_release);

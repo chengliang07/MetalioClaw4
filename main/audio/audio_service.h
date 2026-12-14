@@ -142,6 +142,8 @@ public:
     void PlayPcm(const int16_t* data, size_t samples, int sample_rate);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void AbortPlaybackGeneration();
+    // 丢弃 barge-in 预录缓冲（打断时清掉，避免开头音频被重复发送）
+    void ClearBargeInPreroll();
     void ClearPlaybackQueue();
     bool IsPlaybackPending();
     uint32_t GetPlaybackGeneration() const {
