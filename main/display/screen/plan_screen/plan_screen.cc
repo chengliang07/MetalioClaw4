@@ -506,16 +506,17 @@ void ShowKeyboard(const char* initial) {
     constexpr int32_t kGapY = 8;
     constexpr int32_t kStartX = 40;
     constexpr int32_t kStartY = 184;
-    static char s_key_buf[4][11];
+    // 每个键单独一份字符串（char[2]），不能共用行缓冲，否则指针后续会被覆盖
+    static char s_key_chars[4][10][2];
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 10; ++c) {
             const char ch = kRows[r][c];
-            s_key_buf[r][c] = ch;
-            s_key_buf[r][c + 1] = '\0';
+            s_key_chars[r][c][0] = ch;
+            s_key_chars[r][c][1] = '\0';
             char label[2] = {ch, '\0'};
             MakeKey(overlay, kStartX + c * (kKeyW + kGapX),
                     kStartY + r * (kKeyH + kGapY), kKeyW, kKeyH, label,
-                    s_key_buf[r] + c, 0x1E2A45);
+                    s_key_chars[r][c], 0x1E2A45);
         }
     }
 
@@ -528,7 +529,7 @@ void ShowKeyboard(const char* initial) {
     MakeKey(overlay, 424, bottom_y, 128, 64, I18n::T("取消"), "CANCEL",
             0x334155);
     MakeKey(overlay, 562, bottom_y, 118, 64, I18n::T("确定"), "OK",
-            kColorAccent);
+            0x2563EB);
 }
 
 void OnTypeClicked(lv_event_t* /*event*/) {
@@ -978,15 +979,15 @@ void SetVoiceUi() {
         lv_obj_set_pos(s_ui.say_btn, 452, 528);
         lv_obj_set_size(s_ui.say_btn, 216, 96);
     } else if (recording || s_voice_phase == VoicePhase::Recognizing) {
-        lv_obj_set_pos(s_ui.say_btn, 52, 528);
-        lv_obj_set_size(s_ui.say_btn, 616, 96);
+        lv_obj_set_pos(s_ui.say_btn, 230, 528);
+        lv_obj_set_size(s_ui.say_btn, 260, 96);
     } else {
         lv_obj_set_pos(s_ui.say_btn, 52, 528);
         lv_obj_set_size(s_ui.say_btn, 296, 96);
     }
     lv_obj_set_style_bg_color(
         s_ui.say_btn,
-        lv_color_hex(recording ? 0xDC2626 : kColorAccent), LV_PART_MAIN);
+        lv_color_hex(recording ? 0xDC2626 : 0x2563EB), LV_PART_MAIN);
     if (recording) {
         SetButtonLabel(s_ui.say_btn, I18n::T("停止录音"));
     } else if (preview) {
@@ -1220,6 +1221,7 @@ struct VoiceAsrResult {
     std::string text;
     std::string wav;
     std::vector<std::string> items;
+    std::vector<PlanTask> tasks;
 };
 
 void PostVoiceAsr(VoiceAsrResult* result) {
@@ -1241,8 +1243,19 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                 s_voice_phase = VoicePhase::Idle;
                 SetVoiceUi();
                 s_voice_wav.clear();
-                SetStatus(resolved->text.c_str());
-                StartAddTasks(resolved->items);
+                if (!resolved->tasks.empty()) {
+                    // 后台已经落库，直接用返回的列表刷新，避免再查一次
+                    s_tasks = resolved->tasks;
+                    BuildList();
+                    char buf[48];
+                    std::snprintf(buf, sizeof(buf), "%s %u %s",
+                                  I18n::T("已记下"),
+                                  static_cast<unsigned>(resolved->tasks.size()),
+                                  I18n::T("条计划"));
+                    SetStatus(buf);
+                } else {
+                    SetStatus(resolved->text.c_str());
+                }
             },
             result) != LV_RESULT_OK) {
         s_voice_busy.store(false, std::memory_order_release);
@@ -1284,11 +1297,15 @@ void StartVoiceRecognize() {
             [](void* arg) {
                 auto* result = static_cast<VoiceAsrResult*>(arg);
                 std::string error;
-                result->ok = PlanClient::Recognize(std::move(result->wav),
-                                                   result->text, error);
+                // 直接交给后台：ASR + 拆条 + 落库一次完成，返回当前周期列表
+                std::vector<PlanTask> tasks;
+                result->ok = PlanClient::Ingest(s_period, PlanClient::Today(),
+                                                std::move(result->wav),
+                                                tasks, error);
                 result->error = error;
                 if (result->ok) {
-                    result->items = SplitPlanText(result->text);
+                    result->tasks = tasks;
+                    result->text = I18n::T("已记下计划");
                 }
                 PostVoiceAsr(result);
                 vTaskDelete(nullptr);
@@ -1336,7 +1353,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     screen_make_input_passive(title);
 
     s_ui.day_btn = MakeButton(screen, 448, 24, 104, 52, I18n::T("今日"),
-                              kColorAccent, OnDayClicked);
+                              0x2563EB, OnDayClicked);
     s_ui.week_btn = MakeButton(screen, 564, 24, 104, 52, I18n::T("本周"),
                                0x1E2A45, OnWeekClicked);
     lv_obj_set_style_radius(s_ui.day_btn, 26, LV_PART_MAIN);
@@ -1356,7 +1373,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     // 底部：说计划（录音→ASR）/ 文字输入；录音时显示时长与电平
     // 底部主按钮：两枚等宽（296x96），间距 24，左右各留 52
     s_ui.say_btn = MakeButton(screen, 52, 528, 296, 96,
-                              I18n::T("说计划"), kColorAccent,
+                              I18n::T("说计划"), 0x2563EB,
                               OnSayClicked);
     lv_obj_set_style_radius(s_ui.say_btn, 28, LV_PART_MAIN);
     s_ui.type_btn = MakeButton(screen, 372, 528, 296, 96,

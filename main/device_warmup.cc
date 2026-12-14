@@ -1,0 +1,80 @@
+#include "device_warmup.h"
+
+#include <string>
+#include <vector>
+
+#include "checkin_screen/checkin_client.h"
+#include "checkin_screen/checkin_types.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "math_screen/math_client.h"
+#include "math_screen/math_types.h"
+#include "plan_screen/plan_client.h"
+#include "plan_screen/plan_types.h"
+
+namespace {
+
+constexpr const char* TAG = "DeviceWarmup";
+
+bool NetworkReady() {
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif == nullptr) {
+        return false;
+    }
+    esp_netif_ip_info_t info = {};
+    return esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0;
+}
+
+void WarmupTask(void* /*arg*/) {
+    // 等联网（最多 90 秒）
+    for (int i = 0; i < 180 && !NetworkReady(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    if (!NetworkReady()) {
+        ESP_LOGW(TAG, "network not ready, skip warmup");
+        vTaskDelete(nullptr);
+        return;
+    }
+    // 再等 3 秒，避开开机瞬间的网络/鉴权初始化
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
+    const std::string today = PlanClient::Today();
+
+    {
+        std::vector<CheckinTask> tasks;
+        CheckinPeriod period;
+        std::string error;
+        const bool ok = CheckinClient::Fetch(today, tasks, period, error);
+        ESP_LOGI(TAG, "warmup checkin: %s (%u tasks)", ok ? "ok" : "fail",
+                 static_cast<unsigned>(tasks.size()));
+    }
+    vTaskDelay(pdMS_TO_TICKS(400));
+    {
+        std::vector<PlanTask> tasks;
+        std::string error;
+        const bool ok = PlanClient::Fetch("day", today, tasks, error);
+        ESP_LOGI(TAG, "warmup plan: %s (%u tasks)", ok ? "ok" : "fail",
+                 static_cast<unsigned>(tasks.size()));
+    }
+    vTaskDelay(pdMS_TO_TICKS(400));
+    {
+        std::vector<MathTask> tasks;
+        std::string error;
+        const bool ok = MathClient::Fetch(today, tasks, error);
+        ESP_LOGI(TAG, "warmup math: %s (%u tasks)", ok ? "ok" : "fail",
+                 static_cast<unsigned>(tasks.size()));
+    }
+    ESP_LOGI(TAG, "warmup done");
+    vTaskDelete(nullptr);
+}
+
+}  // namespace
+
+void DeviceWarmup::Start() {
+    if (xTaskCreate(WarmupTask, "dev_warmup", 8192, nullptr, 2, nullptr) !=
+        pdPASS) {
+        ESP_LOGW(TAG, "warmup task create failed");
+    }
+}

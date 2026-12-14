@@ -116,6 +116,7 @@ void SortTasks();
 void ShowDetail(size_t index);
 void ShowList();
 void RefreshDetailText();
+void RefreshDetail();
 void ApplyPhase(Phase phase);
 void StartFetch();
 void StartHistoryFetch();
@@ -419,6 +420,29 @@ void BuildList() {
     }
 }
 
+int ClampAttempts(int attempts) {
+    if (attempts < 0) {
+        return 0;
+    }
+    return attempts > kMaxAttempts ? kMaxAttempts : attempts;
+}
+
+// 详情页的唯一刷新入口：次数、文案、按钮状态一起更新，避免"已讲满"与 x/3 打架。
+void RefreshDetail() {
+    if (s_current >= s_tasks.size()) {
+        return;
+    }
+    s_tasks[s_current].attempts = ClampAttempts(s_tasks[s_current].attempts);
+    RefreshDetailText();
+    if (s_tasks[s_current].attempts >= kMaxAttempts) {
+        SetStatus(I18n::T("这道题已经讲满 3 次"));
+    } else if (s_tasks[s_current].status == "grading") {
+        SetStatus(I18n::T("上次录音还在批改中，可以再讲一次"));
+    } else {
+        SetStatus(I18n::T("点「开始讲题」，把思路讲清楚"));
+    }
+}
+
 void RefreshDetailText() {
     if (s_current >= s_tasks.size()) {
         return;
@@ -460,14 +484,7 @@ void ShowDetail(size_t index) {
     }
     s_current = index;
     s_wav.clear();
-    RefreshDetailText();
-    if (s_tasks[index].attempts >= kMaxAttempts) {
-        SetStatus(I18n::T("这道题已经讲满 3 次"));
-    } else if (s_tasks[index].status == "grading") {
-        SetStatus(I18n::T("上次录音还在批改中，可以再讲一次"));
-    } else {
-        SetStatus(I18n::T("点「开始讲题」，把思路讲清楚"));
-    }
+    RefreshDetail();
     ApplyPhase(Phase::Detail);
     if (s_ui.list_page != nullptr) {
         lv_obj_add_flag(s_ui.list_page, LV_OBJ_FLAG_HIDDEN);
@@ -877,7 +894,7 @@ void PostUpload(UploadResult* result) {
                         task.date = keep_date;
                     }
                 }
-                RefreshDetailText();
+                RefreshDetail();
                 ApplyPhase(Phase::Done);
                 const MathTask& updated = s_tasks[resolved->index];
                 if (!updated.feedback.empty()) {
@@ -1136,7 +1153,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.list_status, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 528);
+    lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 236);
     screen_make_input_passive(s_ui.list_status);
 
     ESP_LOGI(TAG, "create: list done");
@@ -1233,7 +1250,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.status = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_pos(s_ui.status, 30, 602);
+    lv_obj_set_pos(s_ui.status, 30, 576);
     lv_obj_set_width(s_ui.status, 660);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
