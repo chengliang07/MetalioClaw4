@@ -979,8 +979,8 @@ void SetVoiceUi() {
         lv_obj_set_pos(s_ui.say_btn, 452, 528);
         lv_obj_set_size(s_ui.say_btn, 216, 96);
     } else if (recording || s_voice_phase == VoicePhase::Recognizing) {
-        lv_obj_set_pos(s_ui.say_btn, 52, 528);
-        lv_obj_set_size(s_ui.say_btn, 616, 96);
+        lv_obj_set_pos(s_ui.say_btn, 230, 528);
+        lv_obj_set_size(s_ui.say_btn, 260, 96);
     } else {
         lv_obj_set_pos(s_ui.say_btn, 52, 528);
         lv_obj_set_size(s_ui.say_btn, 296, 96);
@@ -1221,6 +1221,7 @@ struct VoiceAsrResult {
     std::string text;
     std::string wav;
     std::vector<std::string> items;
+    std::vector<PlanTask> tasks;
 };
 
 void PostVoiceAsr(VoiceAsrResult* result) {
@@ -1242,8 +1243,19 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                 s_voice_phase = VoicePhase::Idle;
                 SetVoiceUi();
                 s_voice_wav.clear();
-                SetStatus(resolved->text.c_str());
-                StartAddTasks(resolved->items);
+                if (!resolved->tasks.empty()) {
+                    // 后台已经落库，直接用返回的列表刷新，避免再查一次
+                    s_tasks = resolved->tasks;
+                    BuildList();
+                    char buf[48];
+                    std::snprintf(buf, sizeof(buf), "%s %u %s",
+                                  I18n::T("已记下"),
+                                  static_cast<unsigned>(resolved->tasks.size()),
+                                  I18n::T("条计划"));
+                    SetStatus(buf);
+                } else {
+                    SetStatus(resolved->text.c_str());
+                }
             },
             result) != LV_RESULT_OK) {
         s_voice_busy.store(false, std::memory_order_release);
@@ -1285,11 +1297,15 @@ void StartVoiceRecognize() {
             [](void* arg) {
                 auto* result = static_cast<VoiceAsrResult*>(arg);
                 std::string error;
-                result->ok = PlanClient::Recognize(std::move(result->wav),
-                                                   result->text, error);
+                // 直接交给后台：ASR + 拆条 + 落库一次完成，返回当前周期列表
+                std::vector<PlanTask> tasks;
+                result->ok = PlanClient::Ingest(s_period, PlanClient::Today(),
+                                                std::move(result->wav),
+                                                tasks, error);
                 result->error = error;
                 if (result->ok) {
-                    result->items = SplitPlanText(result->text);
+                    result->tasks = tasks;
+                    result->text = I18n::T("已记下计划");
                 }
                 PostVoiceAsr(result);
                 vTaskDelete(nullptr);
