@@ -121,7 +121,7 @@ lv_obj_t* AutoTestScreen::Create() {
 
     OnScreenLoadItems();
 
-    TestUiStripShadows(scr);
+    screen_strip_shadows(scr);
 
     s_poll_timer = lv_timer_create(OnPollTimer, kPollPeriodMs, nullptr);
 
