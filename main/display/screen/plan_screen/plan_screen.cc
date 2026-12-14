@@ -506,16 +506,17 @@ void ShowKeyboard(const char* initial) {
     constexpr int32_t kGapY = 8;
     constexpr int32_t kStartX = 40;
     constexpr int32_t kStartY = 184;
-    static char s_key_buf[4][11];
+    // 每个键单独一份字符串（char[2]），不能共用行缓冲，否则指针后续会被覆盖
+    static char s_key_chars[4][10][2];
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 10; ++c) {
             const char ch = kRows[r][c];
-            s_key_buf[r][c] = ch;
-            s_key_buf[r][c + 1] = '\0';
+            s_key_chars[r][c][0] = ch;
+            s_key_chars[r][c][1] = '\0';
             char label[2] = {ch, '\0'};
             MakeKey(overlay, kStartX + c * (kKeyW + kGapX),
                     kStartY + r * (kKeyH + kGapY), kKeyW, kKeyH, label,
-                    s_key_buf[r] + c, 0x1E2A45);
+                    s_key_chars[r][c], 0x1E2A45);
         }
     }
 
@@ -528,7 +529,7 @@ void ShowKeyboard(const char* initial) {
     MakeKey(overlay, 424, bottom_y, 128, 64, I18n::T("取消"), "CANCEL",
             0x334155);
     MakeKey(overlay, 562, bottom_y, 118, 64, I18n::T("确定"), "OK",
-            kColorAccent);
+            0x2563EB);
 }
 
 void OnTypeClicked(lv_event_t* /*event*/) {
@@ -986,7 +987,7 @@ void SetVoiceUi() {
     }
     lv_obj_set_style_bg_color(
         s_ui.say_btn,
-        lv_color_hex(recording ? 0xDC2626 : kColorAccent), LV_PART_MAIN);
+        lv_color_hex(recording ? 0xDC2626 : 0x2563EB), LV_PART_MAIN);
     if (recording) {
         SetButtonLabel(s_ui.say_btn, I18n::T("停止录音"));
     } else if (preview) {
@@ -1336,7 +1337,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     screen_make_input_passive(title);
 
     s_ui.day_btn = MakeButton(screen, 448, 42, 104, 52, I18n::T("今日"),
-                              kColorAccent, OnDayClicked);
+                              0x2563EB, OnDayClicked);
     s_ui.week_btn = MakeButton(screen, 564, 42, 104, 52, I18n::T("本周"),
                                0x1E2A45, OnWeekClicked);
     lv_obj_set_style_radius(s_ui.day_btn, 26, LV_PART_MAIN);
@@ -1356,7 +1357,7 @@ lv_obj_t* PlanScreen::Create(lv_obj_t* return_screen) {
     // 底部：说计划（录音→ASR）/ 文字输入；录音时显示时长与电平
     // 底部主按钮：两枚等宽（296x96），间距 24，左右各留 52
     s_ui.say_btn = MakeButton(screen, 52, 528, 296, 96,
-                              I18n::T("说计划"), kColorAccent,
+                              I18n::T("说计划"), 0x2563EB,
                               OnSayClicked);
     lv_obj_set_style_radius(s_ui.say_btn, 28, LV_PART_MAIN);
     s_ui.type_btn = MakeButton(screen, 372, 528, 296, 96,
