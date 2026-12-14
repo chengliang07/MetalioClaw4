@@ -1152,7 +1152,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
                                 LV_PART_MAIN);
     lv_obj_set_style_text_align(s_ui.list_status, LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
-    lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 528);
+    lv_obj_align(s_ui.list_status, LV_ALIGN_TOP_MID, 0, 236);
     screen_make_input_passive(s_ui.list_status);
 
     ESP_LOGI(TAG, "create: list done");
@@ -1249,7 +1249,7 @@ lv_obj_t* MathScreen::Create(lv_obj_t* return_screen) {
 
     s_ui.status = lv_label_create(s_ui.detail_page);
     lv_label_set_text(s_ui.status, "");
-    lv_obj_set_pos(s_ui.status, 30, 602);
+    lv_obj_set_pos(s_ui.status, 30, 576);
     lv_obj_set_width(s_ui.status, 660);
     lv_label_set_long_mode(s_ui.status, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_ui.status, &font_puhui_20_4, LV_PART_MAIN);
