@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "home_screen/home_screen.h"
+#include "device_warmup.h"
 #include "i18n.h"
 #include "math_screen/math_client.h"
 #include "pet_client.h"
@@ -1551,6 +1552,8 @@ void BuildMenu() {
 }
 
 void OnEggClicked(lv_event_t* /*event*/) {
+    // 打开菜单时顺手把三个丢的接口焐热，点进去就不用等冷启动
+    DeviceWarmup::WarmOnce();
     // 弹菜单前先停掉语音会话：唤醒态下会话占用比平时大，进应用前先释放。
     if (s_ui.menu == nullptr && s_voice_enabled) {
         StopVoiceUi();
