@@ -13,6 +13,7 @@
 #include "math_screen/math_types.h"
 #include "plan_screen/plan_client.h"
 #include "plan_screen/plan_types.h"
+#include "utils/device_api_client.h"
 
 namespace {
 
@@ -40,7 +41,7 @@ void WarmupTask(void* /*arg*/) {
         return;
     }
     // 再等 3 秒，避开开机瞬间的网络/鉴权初始化
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    vTaskDelay(pdMS_TO_TICKS(6000));
 
     const std::string today = PlanClient::Today();
 
@@ -48,23 +49,29 @@ void WarmupTask(void* /*arg*/) {
         std::vector<CheckinTask> tasks;
         CheckinPeriod period;
         std::string error;
+        device_api::LowPriorityWarmup().store(true);
         const bool ok = CheckinClient::Fetch(today, tasks, period, error);
+        device_api::LowPriorityWarmup().store(false);
         ESP_LOGI(TAG, "warmup checkin: %s (%u tasks)", ok ? "ok" : "fail",
                  static_cast<unsigned>(tasks.size()));
     }
-    vTaskDelay(pdMS_TO_TICKS(400));
+    vTaskDelay(pdMS_TO_TICKS(1200));
     {
         std::vector<PlanTask> tasks;
         std::string error;
+        device_api::LowPriorityWarmup().store(true);
         const bool ok = PlanClient::Fetch("day", today, tasks, error);
+        device_api::LowPriorityWarmup().store(false);
         ESP_LOGI(TAG, "warmup plan: %s (%u tasks)", ok ? "ok" : "fail",
                  static_cast<unsigned>(tasks.size()));
     }
-    vTaskDelay(pdMS_TO_TICKS(400));
+    vTaskDelay(pdMS_TO_TICKS(1200));
     {
         std::vector<MathTask> tasks;
         std::string error;
+        device_api::LowPriorityWarmup().store(true);
         const bool ok = MathClient::Fetch(today, tasks, error);
+        device_api::LowPriorityWarmup().store(false);
         ESP_LOGI(TAG, "warmup math: %s (%u tasks)", ok ? "ok" : "fail",
                  static_cast<unsigned>(tasks.size()));
     }
@@ -86,6 +93,7 @@ void DeviceWarmup::WarmOnce() {
     if (xTaskCreate(
             [](void* /*arg*/) {
                 const std::string today = PlanClient::Today();
+                device_api::LowPriorityWarmup().store(true);
                 {
                     std::vector<CheckinTask> tasks;
                     CheckinPeriod period;
@@ -102,6 +110,7 @@ void DeviceWarmup::WarmOnce() {
                     std::string error;
                     MathClient::Fetch(today, tasks, error);
                 }
+                device_api::LowPriorityWarmup().store(false);
                 ESP_LOGI(TAG, "warm once done");
                 s_warm_once_running = false;
                 vTaskDelete(nullptr);

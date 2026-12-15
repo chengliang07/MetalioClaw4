@@ -1467,6 +1467,11 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_list_offline = false;
         s_list_refresh_pending = false;
         ESP_LOGI(TAG, "load: building list");
+        // 首屏优先用上次缓存的题单（NVS），网络刷新在后台进行，
+        // 避免开机后第一次进入数学丢要空等一次网络请求。
+        if (s_tasks.empty() && MathClient::LoadCachedTasks(s_tasks)) {
+            s_list_offline = true;
+        }
         // 先用上一次的缓存列表秒出页面，再异步刷新。
         SortTasks();
         ShowList();

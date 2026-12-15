@@ -520,6 +520,17 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
     return true;
 }
 
+bool MathClient::LoadCachedTasks(std::vector<MathTask>& tasks) {
+    std::vector<MathTask> cached;
+    LoadCache(cached);
+    if (cached.empty()) {
+        return false;
+    }
+    tasks = std::move(cached);
+    return true;
+}
+
+
 bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
                                std::string& error) {
     error.clear();

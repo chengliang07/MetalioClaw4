@@ -2,10 +2,12 @@
 #include <esp_heap_caps.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "application.h"
 #include "assets/lang_config.h"
@@ -21,6 +23,7 @@
 #include "math_screen/math_client.h"
 #include "pet_client.h"
 #include "pet_types.h"
+#include "settings.h"
 
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
@@ -978,6 +981,86 @@ void StopIdleTimer() {
     }
 }
 
+// 进程重启后第一次进入一丢页时，先用上次的宠物快照占位，网络刷新在后台进行，
+// 避免开机后首次进入要空等 1~2 秒的网络请求。
+constexpr const char* kStateCacheNs = "pet_cache";
+constexpr const char* kStateCacheKey = "state";
+constexpr const char* kStateCacheVer = "v1";
+
+std::string SerializeState(const PetState& st) {
+    char nums[256];
+    std::snprintf(nums, sizeof(nums),
+                  "\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n",
+                  st.food_balance, st.max_food, st.satiety, st.level, st.xp,
+                  st.next_level_xp, st.xp_to_next, st.hatched ? 1 : 0,
+                  st.dormant ? 1 : 0, st.hatch_food_required, st.today_earned,
+                  st.daily_cap, st.reward_remembered, st.reward_forgotten);
+    return std::string(kStateCacheVer) + "\n" + st.name + "\n" + st.mood +
+           "\n" + st.stage + nums;
+}
+
+bool DeserializeState(const std::string& raw, PetState& out) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (parts.size() < 18) {
+        size_t nl = raw.find('\n', pos);
+        if (nl == std::string::npos) {
+            parts.push_back(raw.substr(pos));
+            break;
+        }
+        parts.push_back(raw.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    if (parts.size() < 18 || parts[0] != kStateCacheVer) {
+        return false;
+    }
+    out.name = parts[1];
+    out.mood = parts[2];
+    out.stage = parts[3];
+    auto num = [&parts](size_t i) { return std::atoi(parts[i].c_str()); };
+    out.food_balance = num(4);
+    out.max_food = num(5);
+    out.satiety = num(6);
+    out.level = num(7);
+    out.xp = num(8);
+    out.next_level_xp = num(9);
+    out.xp_to_next = num(10);
+    out.hatched = num(11) != 0;
+    out.dormant = num(12) != 0;
+    out.hatch_food_required = num(13);
+    out.today_earned = num(14);
+    out.daily_cap = num(15);
+    out.reward_remembered = num(16);
+    out.reward_forgotten = num(17);
+    return true;
+}
+
+void LoadStateCache() {
+    if (s_has_state) {
+        return;
+    }
+    Settings settings(kStateCacheNs, true);
+    const std::string raw = settings.GetString(kStateCacheKey, "");
+    if (raw.empty()) {
+        return;
+    }
+    PetState cached;
+    if (!DeserializeState(raw, cached)) {
+        return;
+    }
+    s_state = cached;
+    s_has_state = true;
+    ESP_LOGI(TAG, "pet state restored from cache (level=%d stage=%s)",
+             cached.level, cached.stage.c_str());
+}
+
+void SaveStateCache(const PetState& st) {
+    // Settings 第二参数 true = 可写（投递到 NVS writer 任务，不阻塞调用方）。
+    Settings settings(kStateCacheNs, true);
+    settings.SetString(kStateCacheKey, SerializeState(st));
+}
+
+
 bool IsEggStage() {
     return s_stage == "egg";
 }
@@ -1375,9 +1458,8 @@ void BuildHeader(lv_obj_t* screen) {
     lv_obj_t* back = lv_button_create(screen);
     s_ui.back_btn = back;
     lv_obj_remove_style_all(back);
-    // 顶栏统一按 AGENTS：返回键 (20,18,64,64)。
-    lv_obj_set_size(back, 64, 64);
-    lv_obj_set_pos(back, 20, 18);
+    lv_obj_set_size(back, 72, 72);
+    lv_obj_set_pos(back, 16, 22);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP,
                             LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1392,8 +1474,7 @@ void BuildHeader(lv_obj_t* screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    // 顶栏统一按 AGENTS：标题左对齐 x=100、y=32（与返回键垂直居中对齐）。
-    lv_obj_set_pos(title, 100, 32);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
     screen_make_input_passive(title);
 
     // 右上角：蛋形应用入口，点开 6 个猫头鹰应用格。
@@ -1401,10 +1482,8 @@ void BuildHeader(lv_obj_t* screen) {
     s_ui.egg_btn = egg;
     lv_obj_remove_style_all(egg);
     // 图标只有 42px，点击区放大到 96px，避免每次都要精准点。
-    // 右边缘落在安全线内：x=600 + 96 = 696（原 x=620 右边缘 716 越界），
-    // 且与左对齐标题（x=100 起）不重叠。
     lv_obj_set_size(egg, 96, 96);
-    lv_obj_set_pos(egg, 600, 0);
+    lv_obj_set_pos(egg, 620, 0);
     lv_obj_set_style_bg_opa(egg, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(egg, lv_color_hex(0xFFFFFF),
                               LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1767,6 +1846,9 @@ void StartWorker(RequestKind kind) {
                 auto* result = static_cast<RequestResult*>(arg);
                 result->success =
                     PetClient::Fetch(result->state, result->error);
+                    if (result->success) {
+                        SaveStateCache(result->state);
+                    }
                 PostRequestResult(result);
                 FinishWorkerTask();
             },
@@ -1950,6 +2032,7 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         StartIdleTimer();
         // 先画进程内缓存（首屏占位），再每次进入页面都后台刷新一次；
         // 失败时保留缓存并提示"点我重试"（见 PostRequestResult / OnPetClicked）。
+        LoadStateCache();
         if (s_has_state) {
             SetState(s_state);
         } else {

@@ -22,6 +22,7 @@
 // 既有约束：newlib-nano 不支持 %lld，本文件不做 64 位整型格式化；中文文案保持 UTF-8
 // 原样（本文件不截断文案，调用方截断时注意不要把多字节字符截半）。
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -345,8 +346,46 @@ struct ApiResponse {
 //            response.status/body/code 仍带回最后一次响应信息（status 未拿到时为 0）。
 // 调用顺序与各 client 旧实现保持一致：串行锁 → 网络检查 → api_gate → CreateHttp → Open →
 // 流式读取 → Close → 状态码判定/错误映射。
+// Vercel 的 /api/device/v1/{plan,checkin,math}/* 是对 Supabase 函数的纯转发，
+// 但实测会绕到 fra1 执行、再到新加坡的数据库，单次请求多花约 1.5 秒。
+// 这三个模块的设备请求直接指向 Supabase 函数（鉴权仍是设备令牌，等价于转发），
+// 大幅缩短计划/打卡/数学页面的加载时间。其余接口仍走 www.yi-edu.com。
+inline std::string RewriteToDirectBackend(const std::string& url) {
+    static constexpr const char* kDefaultBase = "https://www.yi-edu.com";
+    static constexpr const char* kSbFunctions =
+        "https://oemsbxavqkmtuyasxsba.supabase.co/functions/v1/";
+    if (url.compare(0, std::strlen(kDefaultBase), kDefaultBase) != 0) {
+        return url;
+    }
+    const std::string path = url.substr(std::strlen(kDefaultBase));
+    struct Mapping {
+        const char* prefix;   // 以 /api/device/v1/ 开头
+        const char* fn;       // Supabase 函数名
+    };
+    static constexpr Mapping kMappings[] = {
+        {"/api/device/v1/math/", "device-math"},
+        {"/api/device/v1/plan/", "device-plan"},
+        {"/api/device/v1/checkin/", "device-checkin"},
+    };
+    for (const auto& m : kMappings) {
+        const size_t plen = std::strlen(m.prefix);
+        if (path.compare(0, plen, m.prefix) == 0) {
+            return std::string(kSbFunctions) + m.fn + "/" + path.substr(plen);
+        }
+    }
+    return url;
+}
+
+// 后台预热（DeviceWarmup）用：为 true 时，kBlocking 请求改为最多等 200ms，
+// 拿不到全局 HTTP 闸门就放弃本次预热，避免和用户正在打开的页面抢网络。
+inline std::atomic<bool>& LowPriorityWarmup() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
 inline bool Call(ApiRequest& request, ApiResponse& response) {
     response = ApiResponse{};
+    request.url = RewriteToDirectBackend(request.url);
     std::unique_lock<std::mutex> serialize_lock;
     if (request.mutex != nullptr) {
         serialize_lock = std::unique_lock<std::mutex>(*request.mutex);
@@ -360,7 +399,13 @@ inline bool Call(ApiRequest& request, ApiResponse& response) {
 
     std::unique_lock<std::mutex> gate_lock(api_gate::Mutex(), std::defer_lock);
     api_gate::ScopedGate timed_gate;
-    if (request.gate == ApiRequest::Gate::kBlocking) {
+    if (request.gate == ApiRequest::Gate::kBlocking &&
+        LowPriorityWarmup().load(std::memory_order_relaxed)) {
+        // 预热请求不阻塞用户操作：最多等 200ms，拿不到就跳过。
+        if (!timed_gate.TryAcquire(200)) {
+            return false;
+        }
+    } else if (request.gate == ApiRequest::Gate::kBlocking) {
         gate_lock.lock();
     } else if (request.gate == ApiRequest::Gate::kTimed) {
         if (!timed_gate.TryAcquire(request.gate_wait_ms)) {

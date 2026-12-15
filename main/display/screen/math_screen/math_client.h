@@ -30,4 +30,8 @@ public:
     static std::string LastDebug();
     // 后台补历史（include_past / 回翻昨天），失败不影响主列表。
     static bool FetchHistory(std::vector<MathTask>& tasks, std::string& error);
+
+    // 同步读取上次成功拉取的题单缓存（NVS），供页面首屏立即渲染，
+    // 之后再由 Fetch 在后台刷新。没有缓存时返回 false。
+    static bool LoadCachedTasks(std::vector<MathTask>& tasks);
 };

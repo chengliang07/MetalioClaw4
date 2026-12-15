@@ -1679,7 +1679,17 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         const char* detail = cJSON_IsString(error) ? error->valuestring : I18n::T("服务错误");
         ESP_LOGE(TAG, "relay error: %s", detail);
         char message[256];
-        std::snprintf(message, sizeof(message), I18n::T("错误：%s"), detail);
+        // 上游内容检查（data inspection failed）多与一句话没听清/噪声有关：
+        // 不把英文技术错误直接甩给用户，提示重说即可（随后会自动恢复聆听）。
+        const bool inspection_error =
+            std::strstr(detail, "inspection") != nullptr ||
+            std::strstr(detail, "Inspection") != nullptr;
+        if (inspection_error) {
+            std::snprintf(message, sizeof(message), "%s",
+                          I18n::T("刚才没听清，请再说一次"));
+        } else {
+            std::snprintf(message, sizeof(message), I18n::T("错误：%s"), detail);
+        }
         post_ui(session, State::Error, message, BubbleRole::Assistant, nullptr);
         // 上游报错后这一轮已经废了：立刻恢复聆听，不能把麦克风一直关着
         // （否则界面停在“回答中”，用户说什么都没反应）。
