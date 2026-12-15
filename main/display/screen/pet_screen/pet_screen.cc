@@ -1375,8 +1375,9 @@ void BuildHeader(lv_obj_t* screen) {
     lv_obj_t* back = lv_button_create(screen);
     s_ui.back_btn = back;
     lv_obj_remove_style_all(back);
-    lv_obj_set_size(back, 72, 72);
-    lv_obj_set_pos(back, 16, 22);
+    // 顶栏统一按 AGENTS：返回键 (20,18,64,64)。
+    lv_obj_set_size(back, 64, 64);
+    lv_obj_set_pos(back, 20, 18);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP,
                             LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1391,7 +1392,8 @@ void BuildHeader(lv_obj_t* screen) {
     lv_obj_set_style_text_font(title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(kColorText),
                                 LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
+    // 顶栏统一按 AGENTS：标题左对齐 x=100、y=32（与返回键垂直居中对齐）。
+    lv_obj_set_pos(title, 100, 32);
     screen_make_input_passive(title);
 
     // 右上角：蛋形应用入口，点开 6 个猫头鹰应用格。
@@ -1399,8 +1401,10 @@ void BuildHeader(lv_obj_t* screen) {
     s_ui.egg_btn = egg;
     lv_obj_remove_style_all(egg);
     // 图标只有 42px，点击区放大到 96px，避免每次都要精准点。
+    // 右边缘落在安全线内：x=600 + 96 = 696（原 x=620 右边缘 716 越界），
+    // 且与左对齐标题（x=100 起）不重叠。
     lv_obj_set_size(egg, 96, 96);
-    lv_obj_set_pos(egg, 620, 0);
+    lv_obj_set_pos(egg, 600, 0);
     lv_obj_set_style_bg_opa(egg, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(egg, lv_color_hex(0xFFFFFF),
                               LV_PART_MAIN | LV_STATE_PRESSED);

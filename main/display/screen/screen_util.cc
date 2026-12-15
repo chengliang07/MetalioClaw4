@@ -118,33 +118,15 @@ void swipe_back_event_cb(lv_event_t* e) {
     }
 }
 
-// Recursively flag every descendant so LV_EVENT_GESTURE bubbles up to the
-// screen, regardless of which widget was the press target.  We also enable
-// LV_OBJ_FLAG_EVENT_BUBBLE so PRESSED / RELEASED that originate on a child
-// widget reach the manual tracker -- this lets a right-swipe that started
-// on a button or icon still navigate back, even when LVGL's built-in
-// gesture detector decides the movement wasn't large enough to fire
-// LV_EVENT_GESTURE.  Called once from screen_attach_swipe_back() after the
-// screen tree has been built.
-void enable_gesture_bubble(lv_obj_t* obj) {
-    if (obj == nullptr) {
-        return;
-    }
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_EVENT_BUBBLE);
-    const uint32_t count = lv_obj_get_child_count(obj);
-    for (uint32_t i = 0; i < count; ++i) {
-        enable_gesture_bubble(lv_obj_get_child(obj, i));
-    }
-}
-
 void swipe_back_screen_loaded_cb(lv_event_t* e) {
     // The screen is built first, then loaded.  Walk the (now-populated)
     // tree and enable gesture bubbling on every child.  Doing it here
     // (rather than at attach time) lets callers add children after
     // screen_attach_swipe_back() and still get the right behaviour.
+    // Rows created *after* SCREEN_LOADED (list rebuilds, async refresh) must
+    // call screen_enable_gesture_bubble_recursive() themselves.
     lv_obj_t* scr = lv_event_get_current_target_obj(e);
-    enable_gesture_bubble(scr);
+    screen_enable_gesture_bubble_recursive(scr);
 }
 
 }  // namespace
@@ -192,6 +174,18 @@ void screen_swipe_back_ignore(lv_obj_t* obj, bool recursive) {
     const uint32_t count = lv_obj_get_child_count(obj);
     for (uint32_t i = 0; i < count; ++i) {
         screen_swipe_back_ignore(lv_obj_get_child(obj, i), true);
+    }
+}
+
+void screen_enable_gesture_bubble_recursive(lv_obj_t* obj) {
+    if (obj == nullptr) {
+        return;
+    }
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_EVENT_BUBBLE);
+    const uint32_t count = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < count; ++i) {
+        screen_enable_gesture_bubble_recursive(lv_obj_get_child(obj, i));
     }
 }
 

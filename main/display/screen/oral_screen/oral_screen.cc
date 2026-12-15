@@ -24,6 +24,7 @@
 #include "board.h"
 #include "home_screen/home_screen.h"
 #include "chat_screen/chat_screen.h"
+#include "i18n.h"
 #include "idle_power_policy.h"
 #include "pwr_key_handler.h"
 #include "settings.h"
@@ -545,7 +546,7 @@ void flush_stream_text(uint32_t session, bool close_assistant = false) {
         s_stream_text_ms = 0;
     }
     if (text.empty()) return;
-    if (!post_ui(session, State::Answering, "回答中…", BubbleRole::Assistant,
+    if (!post_ui(session, State::Answering, I18n::T("回答中…"), BubbleRole::Assistant,
                  text.c_str(), false, false, close_assistant)) {
         // UI 队列没排上：文本必须还回去，否则这一句在屏幕上永久消失。
         std::lock_guard<std::mutex> lock(s_text_mutex);
@@ -1336,7 +1337,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                 "student with one short friendly English sentence, then wait "
                 "for them to speak.\"}");
         }
-        post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+        post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
     } else if (std::strcmp(type, "relay.speech_started") == 0) {
         // 用户开口：在这里分配 turn id。转写增量常常早于 speech_stopped，
         // 用开口时刻分配，同一句的增量/整句才会落在同一个 id 上。
@@ -1384,9 +1385,9 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             // 这里不能带 reset_user：转写常常比 speech_stopped 先到，重置指针
             // 会让后面的转写再建一条，屏幕上就是同一句出现两次。
             // 只有“用户按打断”才需要封口（见 Interrupt）。
-            post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+            post_ui(session, State::Answering, I18n::T("思考中…"), BubbleRole::User,
                     nullptr, false, false, false, false);
-            post_ui(session, State::Answering, "思考中…", BubbleRole::User, "…");
+            post_ui(session, State::Answering, I18n::T("思考中…"), BubbleRole::User, "…");
         }
         s_user_pending_ms.store(now_ms(), std::memory_order_release);
     } else if (std::strcmp(type, "relay.user_transcript.delta") == 0) {
@@ -1402,10 +1403,10 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
             if (s_user_pending.exchange(false, std::memory_order_acq_rel)) {
                 // 第一个增量直接把占位符替换掉，保持气泡顺序
-                post_ui(session, State::Listening, "聆听中…", BubbleRole::User,
+                post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::User,
                         delta->valuestring, false, false, false, false, true);
             } else {
-                post_ui(session, State::Listening, "聆听中…", BubbleRole::User,
+                post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::User,
                         delta->valuestring, true);
             }
         }
@@ -1447,7 +1448,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                 // 没有增量、只给了整句：回填占位气泡
                 if (cJSON_IsString(text) && text->valuestring != nullptr &&
                     text->valuestring[0] != '\0') {
-                    post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                    post_ui(session, State::Answering, I18n::T("思考中…"), BubbleRole::User,
                             text->valuestring, false, false, false, false, true);
                 }
             } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
@@ -1471,7 +1472,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                 const size_t done_len = std::strlen(text->valuestring);
                 if (!done_has_cjk && done_len > streamed_len * 5 / 4 &&
                     done_len > streamed_len + 6) {
-                    post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                    post_ui(session, State::Answering, I18n::T("思考中…"), BubbleRole::User,
                             text->valuestring, false, false, false, false, true);
                     ESP_LOGW(TAG, "user text upgraded %u -> %u bytes",
                              (unsigned)streamed_len, (unsigned)done_len);
@@ -1481,7 +1482,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
         } else if (s_user_streamed.exchange(false, std::memory_order_acq_rel)) {
             // 一轮结束：关掉本轮标记，下一句才会新建气泡。
             // reset_user 现在只清标记、不清指针，不会再有重复气泡。
-            post_ui(session, State::Answering, "思考中…",
+            post_ui(session, State::Answering, I18n::T("思考中…"),
                     BubbleRole::Assistant, nullptr, false, false, false, true);
         } else if (cJSON_IsString(text) && text->valuestring != nullptr &&
                    text->valuestring[0] != '\0') {
@@ -1491,7 +1492,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
                 has_real_text = !s_user_text.empty() && s_user_text != "…";
             }
             if (!has_real_text) {
-                post_ui(session, State::Answering, "思考中…", BubbleRole::User,
+                post_ui(session, State::Answering, I18n::T("思考中…"), BubbleRole::User,
                         text->valuestring);
             }
         }
@@ -1508,7 +1509,7 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_response_text.clear();
             s_stream_text_ms = 0;
         }
-        post_ui(session, State::Answering, "回答中…", BubbleRole::Assistant,
+        post_ui(session, State::Answering, I18n::T("回答中…"), BubbleRole::Assistant,
                 nullptr, false, true);
         // 从本轮起点重新计时，避免上一轮的旧时间戳立刻触发 watchdog。
         {
@@ -1672,13 +1673,13 @@ void handle_json(const char* data, size_t len, uint32_t session) {
             s_last_audio_ms.store(now, std::memory_order_relaxed);
             s_rstart_ms.store(now, std::memory_order_relaxed);
         }
-        post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+        post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
     } else if (std::strcmp(type, "relay.error") == 0) {
         const cJSON* error = cJSON_GetObjectItem(root, "error");
-        const char* detail = cJSON_IsString(error) ? error->valuestring : "服务错误";
+        const char* detail = cJSON_IsString(error) ? error->valuestring : I18n::T("服务错误");
         ESP_LOGE(TAG, "relay error: %s", detail);
         char message[256];
-        std::snprintf(message, sizeof(message), "错误：%s", detail);
+        std::snprintf(message, sizeof(message), I18n::T("错误：%s"), detail);
         post_ui(session, State::Error, message, BubbleRole::Assistant, nullptr);
         // 上游报错后这一轮已经废了：立刻恢复聆听，不能把麦克风一直关着
         // （否则界面停在“回答中”，用户说什么都没反应）。
@@ -1712,12 +1713,12 @@ bool connect_websocket(uint32_t session, std::string& error) {
     }
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
-        error = "网络未就绪";
+        error = I18n::T("网络未就绪");
         return false;
     }
     auto ws = network->CreateWebSocket(1);
     if (!ws) {
-        error = "创建 WebSocket 失败";
+        error = I18n::T("创建 WebSocket 失败");
         return false;
     }
     ws->SetReceiveBufferSize(32768);
@@ -1766,12 +1767,12 @@ bool connect_websocket(uint32_t session, std::string& error) {
         }
         ESP_LOGW(TAG, "ws error code=%d", code);
         char message[128];
-        std::snprintf(message, sizeof(message), "WebSocket 错误：%d", code);
+        std::snprintf(message, sizeof(message), I18n::T("WebSocket 错误：%d"), code);
         post_ui(session, State::Error, message, BubbleRole::Assistant, nullptr);
     });
     if (!ws->Connect(relay_url.c_str())) {
         char message[128];
-        std::snprintf(message, sizeof(message), "连接口语服务失败：%d", ws->GetLastError());
+        std::snprintf(message, sizeof(message), I18n::T("连接口语服务失败：%d"), ws->GetLastError());
         error = message;
         if (s_active_ws_instance.load(std::memory_order_acquire) ==
             ws_instance) {
@@ -1826,7 +1827,7 @@ void stream_microphone(uint32_t session) {
                 s_user_pending.store(false, std::memory_order_release);
                 s_user_pending_ms.store(0, std::memory_order_release);
                 s_user_placeholder_deadline_ms.store(0, std::memory_order_release);
-                post_ui(session, State::Listening, "聆听中…", BubbleRole::User,
+                post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::User,
                         "", false, false, false, false, true);
             }
         }
@@ -1845,7 +1846,7 @@ void stream_microphone(uint32_t session) {
             s_uplink_mute_until_ms.store(now_ms() + 600, std::memory_order_relaxed);
             clear_tx_queue();
             s_mic_enabled.store(true, std::memory_order_release);
-            post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+            post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
 #if ORAL_TRACE
             ESP_LOGI(TAG, "[T] ev=interrupt up=%u", now_ms());
             t_turn_open.store(false);
@@ -1878,7 +1879,7 @@ void stream_microphone(uint32_t session) {
                 send_ws_json("{\"type\":\"interrupt\"}");
                 send_ws_json("{\"type\":\"resume_mic\"}");
                 s_mic_enabled.store(true, std::memory_order_release);
-                post_ui(session, State::Listening, "聆听中…",
+                post_ui(session, State::Listening, I18n::T("聆听中…"),
                         BubbleRole::Assistant, nullptr);
             }
         }
@@ -1901,7 +1902,7 @@ void stream_microphone(uint32_t session) {
                     s_mic_enabled.store(true, std::memory_order_release);
                     send_ws_json("{\"type\":\"resume_mic\"}");
                     post_ui(session, State::Listening,
-                            "聆听中…", BubbleRole::Assistant, nullptr);
+                            I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
 #if ORAL_TRACE
                     ESP_LOGW(TAG, "[T] ev=resume_timeout8s up=%u", now_ms());
                     t_turn_open.store(false);
@@ -1913,7 +1914,7 @@ void stream_microphone(uint32_t session) {
                     // 刚播完的尾音可能还在扬声器里，留 150ms 静音窗
                     s_uplink_mute_until_ms.store(now_ms() + 150, std::memory_order_relaxed);
                     send_ws_json("{\"type\":\"resume_mic\"}");
-                    post_ui(session, State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+                    post_ui(session, State::Listening, I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
 #if ORAL_TRACE
                     {
                         const uint32_t up = now_ms();
@@ -1980,7 +1981,7 @@ void worker_task(void* /*arg*/) {
     s_resample_position = 0;
 
     if (!audio.IsStarted()) {
-        post_ui(session, State::Error, "音频未就绪", BubbleRole::Assistant, nullptr);
+        post_ui(session, State::Error, I18n::T("音频未就绪"), BubbleRole::Assistant, nullptr);
         s_worker_task = nullptr;
         s_worker_running.store(false, std::memory_order_release);
         DeleteCurrentPsramTask();
@@ -1996,7 +1997,7 @@ void worker_task(void* /*arg*/) {
         // 每次建连都换发送 token：上一连接残留的发送任务立刻失效，
         // 不会抢新连接的 s_ws 或新会话的音频帧。
         s_tx_token.fetch_add(1, std::memory_order_acq_rel);
-        post_ui(session, State::Connecting, "连接中…", BubbleRole::Assistant, nullptr);
+        post_ui(session, State::Connecting, I18n::T("连接中…"), BubbleRole::Assistant, nullptr);
         std::string error;
         if (!connect_websocket(session, error)) {
             if (++connect_failures >= 3) {
@@ -2018,7 +2019,7 @@ void worker_task(void* /*arg*/) {
             // 等待 ready 期间断线：清掉标记，交给下面的连接失败重试流程。
             s_reconnect_requested.store(false, std::memory_order_release);
             if (++connect_failures >= 3) {
-                post_ui(session, State::Error, "等待口语服务就绪超时", BubbleRole::Assistant, nullptr);
+                post_ui(session, State::Error, I18n::T("等待口语服务就绪超时"), BubbleRole::Assistant, nullptr);
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -2063,7 +2064,7 @@ void worker_task(void* /*arg*/) {
             audio.ClearPlaybackQueue();
             clear_audio_queue();
             s_generation.fetch_add(1, std::memory_order_acq_rel);
-            post_ui(session, State::Connecting, "连接中断，正在重连…", BubbleRole::Assistant, nullptr);
+            post_ui(session, State::Connecting, I18n::T("连接中断，正在重连…"), BubbleRole::Assistant, nullptr);
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -2097,7 +2098,7 @@ void worker_task(void* /*arg*/) {
                         return;
                     }
                     if (s_screen != nullptr && lv_screen_active() == s_screen) {
-                        set_status_visual(State::Idle, "等待唤醒…");
+                        set_status_visual(State::Idle, I18n::T("等待唤醒…"));
                     }
                 },
                 reinterpret_cast<void*>(static_cast<uintptr_t>(session)));
@@ -2139,7 +2140,7 @@ void start_session() {
         } else {
             if (s_start_retry_timer == nullptr) {
                 s_start_retries.store(0, std::memory_order_release);
-                post_ui(s_session.load(), State::Error, "口语会话切换超时",
+                post_ui(s_session.load(), State::Error, I18n::T("口语会话切换超时"),
                         BubbleRole::Assistant, nullptr);
             }
         }
@@ -2192,7 +2193,7 @@ void start_session() {
     if (CreatePsramTask(worker_task, "oral_ws", 12288, nullptr, 4, &s_worker_task) != pdPASS) {
         s_worker_running.store(false, std::memory_order_release);
         s_worker_task = nullptr;
-        post_ui(s_session.load(), State::Error, "启动口语会话失败", BubbleRole::Assistant, nullptr);
+        post_ui(s_session.load(), State::Error, I18n::T("启动口语会话失败"), BubbleRole::Assistant, nullptr);
     }
 }
 
@@ -2369,7 +2370,7 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     lv_obj_center(back_icon);
 
     s_title = lv_label_create(header);
-    lv_label_set_text(s_title, "一丢口语");
+    lv_label_set_text(s_title, I18n::T("一丢口语"));
     lv_obj_set_style_text_color(s_title, lv_color_hex(kColorHeaderText), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_align(s_title, LV_ALIGN_LEFT_MID, 16 + kBackBtnSize + 12, 0);
@@ -2411,7 +2412,7 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     lv_obj_set_style_pad_all(s_status_dot, 0, LV_PART_MAIN);
 
     s_status = lv_label_create(s_status_pill);
-    lv_label_set_text(s_status, "连接中…");
+    lv_label_set_text(s_status, I18n::T("连接中…"));
     lv_obj_set_style_text_font(s_status, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_status, lv_color_hex(kColorStatusConnecting), LV_PART_MAIN);
     screen_make_input_passive(s_status);
@@ -2475,7 +2476,7 @@ lv_obj_t* OralScreen::Create(lv_obj_t* return_screen) {
     s_status_seeded = false;
     s_wave_timer = lv_timer_create(wave_timer_cb, 90, nullptr);
     s_placeholder_timer = lv_timer_create(placeholder_timer_cb, 500, nullptr);
-    set_status_visual(State::Connecting, "连接中…");
+    set_status_visual(State::Connecting, I18n::T("连接中…"));
 
     // 本地开场白：进页面立刻显示，不走网络（网络打招呼首字要 10 秒以上）。
     // 先建一条 AI 气泡，再发一次 reset 把它“封口”，保证第一句真实回答
@@ -2543,14 +2544,14 @@ void OralScreen::Interrupt() {
     s_user_pending_ms.store(now_ms(), std::memory_order_release);
     // reset_user=true：先把被打断的那条封口，再建新占位 —— 打断后说的话
     // 必须另起一条气泡，绝不能改写上一条。
-    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::User, "…",
+    post_ui(s_session.load(), State::Listening, I18n::T("聆听中…"), BubbleRole::User, "…",
             false, false, false, true);
     s_generation.fetch_add(1, std::memory_order_acq_rel);
     s_response_done_pending.store(false, std::memory_order_release);
     s_end_after_playback.store(false, std::memory_order_release);
     s_interrupt_requested.store(true, std::memory_order_release);
     s_mic_enabled.store(true, std::memory_order_release);
-    post_ui(s_session.load(), State::Listening, "聆听中…", BubbleRole::Assistant, nullptr);
+    post_ui(s_session.load(), State::Listening, I18n::T("聆听中…"), BubbleRole::Assistant, nullptr);
 }
 
 void OralScreen::RequestInterrupt() {

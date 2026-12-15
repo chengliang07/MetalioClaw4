@@ -20,6 +20,7 @@
 
 #include <cstring>
 #include <cerrno>
+#include <cctype>
 #include <climits>
 #include <cstdlib>
 #include <vector>
@@ -29,6 +30,35 @@
 #define TAG "Ota"
 
 namespace {
+
+// 固件下载只允许明确的 https:// URL（拒绝 http://、空串、带空白控制字符或无主机名）。
+bool IsHttpsUrl(const std::string& url) {
+    constexpr const char* kHttpsScheme = "https://";
+    constexpr size_t kSchemeLen = 8;
+    if (url.size() <= kSchemeLen || url.size() > 1024) {
+        return false;
+    }
+    for (size_t i = 0; i < kSchemeLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(url[i])) != kHttpsScheme[i]) {
+            return false;
+        }
+    }
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f) {
+            return false;
+        }
+    }
+    const size_t host_start = kSchemeLen;
+    size_t host_end = url.find_first_of("/?#", host_start);
+    if (host_end == std::string::npos) {
+        host_end = url.size();
+    }
+    const std::string authority = url.substr(host_start, host_end - host_start);
+    if (authority.empty() || authority.find('@') != std::string::npos) {
+        return false;
+    }
+    return true;
+}
 
 class LvglPauseGuard {
 public:
@@ -268,17 +298,23 @@ esp_err_t Ota::CheckVersion() {
         }
 
         if (cJSON_IsString(version) && cJSON_IsString(url)) {
-            // Check if the version is newer, for example, 0.1.0 is newer than 0.0.1
-            has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
-            if (has_new_version_) {
-                ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
+            if (!IsHttpsUrl(firmware_url_)) {
+                // 服务器下发非 https 下载地址时拒绝自动升级（不做 Secure Boot 时的基础加固）。
+                ESP_LOGE(TAG, "Reject non-https firmware URL: %s", firmware_url_.c_str());
+                has_new_version_ = false;
             } else {
-                ESP_LOGI(TAG, "Current is the latest version");
-            }
-            // If the force flag is set to 1, the given version is forced to be installed
-            cJSON *force = cJSON_GetObjectItem(firmware, "force");
-            if (cJSON_IsNumber(force) && force->valueint == 1) {
-                has_new_version_ = true;
+                // Check if the version is newer, for example, 0.1.0 is newer than 0.0.1
+                has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
+                if (has_new_version_) {
+                    ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
+                } else {
+                    ESP_LOGI(TAG, "Current is the latest version");
+                }
+                // If the force flag is set to 1, the given version is forced to be installed
+                cJSON *force = cJSON_GetObjectItem(firmware, "force");
+                if (cJSON_IsNumber(force) && force->valueint == 1) {
+                    has_new_version_ = true;
+                }
             }
         }
     } else {
@@ -310,6 +346,11 @@ void Ota::MarkCurrentVersionValid() {
 }
 
 bool Ota::Upgrade(const std::string& firmware_url) {
+    // 不做 Secure Boot 的前提下，至少保证下载链路是 https 且镜像描述与当前固件同源。
+    if (!IsHttpsUrl(firmware_url)) {
+        ESP_LOGE(TAG, "Refuse firmware upgrade from non-https URL: %s", firmware_url.c_str());
+        return false;
+    }
     LvglPauseGuard lvgl_pause;
     ESP_LOGI(TAG, "Upgrading firmware from %s", firmware_url.c_str());
     esp_ota_handle_t update_handle = 0;
@@ -398,8 +439,55 @@ bool Ota::Upgrade(const std::string& firmware_url) {
                 esp_app_desc_t new_app_info;
                 memcpy(&new_app_info, pending_buf + kAppDescOffset, sizeof(esp_app_desc_t));
 
-                auto current_version = esp_app_get_description()->version;
-                ESP_LOGI(TAG, "Current version: %s, New version: %s", current_version, new_app_info.version);
+                const esp_app_desc_t* current_app = esp_app_get_description();
+                const char* reject_reason = nullptr;
+                if (new_app_info.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+                    reject_reason = "invalid app descriptor magic";
+                } else if (memchr(new_app_info.project_name, '\0',
+                                  sizeof(new_app_info.project_name)) == nullptr ||
+                           new_app_info.project_name[0] == '\0') {
+                    reject_reason = "missing/invalid project_name";
+                } else if (strncmp(new_app_info.project_name, current_app->project_name,
+                                   sizeof(new_app_info.project_name)) != 0) {
+                    reject_reason = "project_name mismatch";
+                } else if (memchr(new_app_info.version, '\0',
+                                  sizeof(new_app_info.version)) == nullptr ||
+                           new_app_info.version[0] == '\0') {
+                    reject_reason = "missing/invalid version";
+                } else {
+                    bool valid_chars = true;
+                    for (size_t i = 0; new_app_info.version[i] != '\0'; ++i) {
+                        const unsigned char c =
+                            static_cast<unsigned char>(new_app_info.version[i]);
+                        if (!std::isalnum(c) && c != '.' && c != '-' && c != '_' &&
+                            c != '+') {
+                            valid_chars = false;
+                            break;
+                        }
+                    }
+                    if (!valid_chars || ParseVersion(new_app_info.version).empty()) {
+                        reject_reason = "invalid version format";
+                    } else if (!firmware_version_.empty() &&
+                               firmware_url == firmware_url_ &&
+                               strcmp(new_app_info.version, firmware_version_.c_str()) != 0) {
+                        // OTA 服务器先宣告了版本号，镜像内版本必须与之一致，避免“说 A 装 B”。
+                        reject_reason = "version does not match advertised firmware version";
+                    }
+                }
+                if (reject_reason != nullptr) {
+                    ESP_LOGE(TAG,
+                             "Reject firmware image: %s (project_name='%.*s', version='%.*s', current='%s')",
+                             reject_reason,
+                             static_cast<int>(sizeof(new_app_info.project_name)),
+                             new_app_info.project_name,
+                             static_cast<int>(sizeof(new_app_info.version)),
+                             new_app_info.version,
+                             current_app->project_name);
+                    http->Close();
+                    return false;
+                }
+                ESP_LOGI(TAG, "Current version: %s, New version: %s",
+                         current_app->version, new_app_info.version);
 
                 esp_err_t begin_err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
                 if (begin_err != ESP_OK) {

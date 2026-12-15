@@ -1,5 +1,6 @@
 #include "podcast_client.h"
 #include "utils/api_gate.h"
+#include "utils/device_api_client.h"
 
 #include <atomic>
 #include <cctype>
@@ -9,7 +10,6 @@
 #include <cstdio>
 #include <ctime>
 #include <cstring>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <netdb.h>
@@ -18,23 +18,15 @@
 #include <sys/socket.h>
 #include <vector>
 
-#include "board.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "http.h"
-#include "settings.h"
-#include "system_info.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 namespace {
 
 constexpr const char* TAG = "PodcastClient";
-constexpr const char* kSettingsNs = "podcast";
-constexpr const char* kKeyApiBase = "api_base";
-constexpr const char* kKeyDeviceToken = "device_token";
 constexpr int kHttpTimeoutMs = 10000;
+constexpr size_t kMaxResponseBytes = 512 * 1024;
 
 // 列表响应缓存：接口本身约 2-3 秒，避免同一次入口/下拉刷新重复请求。
 std::mutex s_list_cache_mutex;
@@ -65,56 +57,13 @@ std::vector<PlayCacheEntry> s_play_cache;
 // 直连 CDN 是否可用：第一次播放失败就关掉，回退走 /play 的同域代理。
 std::atomic<bool> s_direct_cdn_enabled{true};
 
-std::string TrimTrailingSlash(std::string value) {
-    while (!value.empty() && value.back() == '/') {
-        value.pop_back();
-    }
-    return value;
-}
-
-std::string UrlEncode(const std::string& value) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(value.size() * 3);
-    for (unsigned char ch : value) {
-        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' ||
-            ch == '~') {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[ch >> 4]);
-            out.push_back(kHex[ch & 0x0F]);
-        }
-    }
-    return out;
-}
-
-const char* JsonString(const cJSON* object, const char* primary,
-                       const char* fallback = nullptr) {
-    const cJSON* item = cJSON_GetObjectItem(object, primary);
-    if (!cJSON_IsString(item) && fallback != nullptr) {
-        item = cJSON_GetObjectItem(object, fallback);
-    }
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-int JsonInt(const cJSON* object, const char* primary,
-            const char* fallback = nullptr) {
-    const cJSON* item = cJSON_GetObjectItem(object, primary);
-    if (!cJSON_IsNumber(item) && fallback != nullptr) {
-        item = cJSON_GetObjectItem(object, fallback);
-    }
-    return cJSON_IsNumber(item) ? item->valueint : 0;
-}
-
-bool JsonBool(const cJSON* object, const char* primary,
-              const char* fallback = nullptr) {
-    const cJSON* item = cJSON_GetObjectItem(object, primary);
-    if (item == nullptr && fallback != nullptr) {
-        item = cJSON_GetObjectItem(object, fallback);
-    }
-    return cJSON_IsTrue(item);
-}
+// 错误映射策略（后端中文 error 优先；401/403 与 404 兜底）。
+const device_api::ErrorPolicy kErrorPolicy = {
+    nullptr,
+    0,
+    "播客服务还没开通，稍后再试",
+    nullptr,
+};
 
 const cJSON* FindPodcastArray(const cJSON* root) {
     if (cJSON_IsArray(root)) {
@@ -142,10 +91,9 @@ const cJSON* FindPodcastArray(const cJSON* root) {
 
 bool LoadConfig(std::string& api_base, std::string& device_token,
                 std::string& error) {
-    Settings settings(kSettingsNs, false);
-    api_base = TrimTrailingSlash(settings.GetString(kKeyApiBase, CONFIG_PODCAST_API_BASE));
-    device_token = settings.GetString(kKeyDeviceToken, CONFIG_PODCAST_DEVICE_TOKEN);
-    if (api_base.empty() || device_token.empty()) {
+    api_base = device_api::LoadApiBase();
+    if (api_base.empty() ||
+        !device_api::LoadDeviceToken(device_token, error)) {
         error = "播客服务未配置\n请联系管理员绑定设备";
         return false;
     }
@@ -172,9 +120,7 @@ std::string HostOfUrl(const std::string& url) {
 }
 
 bool UrlBelongsToApiHost(const std::string& url) {
-    Settings settings(kSettingsNs, false);
-    const std::string api_base = TrimTrailingSlash(
-        settings.GetString(kKeyApiBase, CONFIG_PODCAST_API_BASE));
+    const std::string api_base = device_api::LoadApiBase();
     const std::string api_host = HostOfUrl(api_base);
     if (api_host.empty()) {
         return false;
@@ -191,59 +137,25 @@ bool HttpGet(const std::string& url, const std::string& device_token,
     if (hold_gate) {
         gate.lock();
     }
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        error = "网络未连接";
-        return false;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        error = "创建网络请求失败";
-        return false;
-    }
-
-    const std::string authorization = "Bearer " + device_token;
-    http->SetTimeout(timeout_ms);
-    http->SetHeader("Accept", "application/json");
-    // Cloudflare 会直接 403 掉不带 User-Agent 的请求（固件里表现为“设备未授权”）。
-    http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
+    device_api::ApiRequest request;
+    request.method = "GET";
+    request.url = url;
+    request.token = device_token;
     // 不再强制 close：每次点击都重握手 TLS 要多花数百毫秒。
-    http->SetHeader("Connection", "keep-alive");
-    http->SetHeader("Authorization", authorization);
-    if (!http->Open("GET", url)) {
-        error = "连接播客服务失败";
-        return false;
-    }
+    request.keep_alive = true;
+    request.timeout_ms = timeout_ms;
+    request.max_body_bytes = kMaxResponseBytes;
+    request.mutex = nullptr;  // 由全局 api_gate 串行化
+    request.gate = device_api::ApiRequest::Gate::kExternal;  // 上面已持闸
+    request.service = "播客";
+    request.policy = &kErrorPolicy;
 
-    status = http->GetStatusCode();
-    // ReadAll() 对超过 8KB 的 chunked 响应会死锁，这里流式读取。
-    body.clear();
-    char chunk[2048];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取播客服务响应失败";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 512 * 1024) {
-            break;
-        }
-    }
-    http->Close();
-    if (status < 200 || status >= 300) {
-        if (status == 401 || status == 403) {
-            error = "设备未授权";
-        } else {
-            error = "播客服务返回 HTTP " + std::to_string(status);
-        }
-        return false;
-    }
-    return true;
+    device_api::ApiResponse response;
+    const bool ok = device_api::Call(request, response);
+    status = response.status;
+    body = std::move(response.body);
+    error = std::move(response.error);
+    return ok;
 }
 
 }  // namespace
@@ -428,18 +340,21 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
             continue;
         }
         PodcastItem podcast;
-        podcast.id = JsonString(item, "id", "podcast_id");
-        podcast.title = JsonString(item, "title");
+        podcast.id = device_api::JsonString(item, "id", "podcast_id");
+        podcast.title = device_api::JsonString(item, "title");
         podcast.description =
-            JsonString(item, "description", "summary");
-        podcast.cover_url = JsonString(item, "cover_url", "cover");
+            device_api::JsonString(item, "description", "summary");
+        podcast.cover_url =
+            device_api::JsonString(item, "cover_url", "cover");
         podcast.duration_seconds =
-            JsonInt(item, "duration_seconds", "duration");
-        podcast.completed = JsonBool(item, "completed", "is_completed");
+            device_api::JsonInt(item, "duration_seconds", "duration");
+        podcast.completed =
+            device_api::JsonBool(item, "completed", "is_completed");
         // 列表接口若已带回临时播放地址，直接种进缓存，点击时无需再等 /play。
         // 只接受同域地址：真机实测 muse.ai 直连首帧 5.5~8.5 秒，比同域代理
         // （3.5~4.9 秒）更慢，所以外部 CDN 直链不采用，统一走 /play 代理。
-        const char* list_play_url = JsonString(item, "play_url", "url");
+        const char* list_play_url =
+            device_api::JsonString(item, "play_url", "url");
         if (list_play_url[0] != '\0' && !podcast.id.empty() &&
             UrlBelongsToApiHost(list_play_url)) {
             ++list_play_url_count;
@@ -449,9 +364,9 @@ PodcastList PodcastClient::FetchPodcasts(std::string& error) {
             PodcastPlayInfo info;
             info.ok = true;
             info.url = list_play_url;
-            info.format = JsonString(item, "format");
+            info.format = device_api::JsonString(item, "format");
             info.expires_at =
-                JsonString(item, "expires_at", "expiresAt");
+                device_api::JsonString(item, "expires_at", "expiresAt");
             time_t expires = ParseExpiresAt(info.expires_at);
             if (expires <= 0) {
                 expires = time(nullptr) + kPlayCacheSeconds;
@@ -512,7 +427,7 @@ PodcastPlayInfo PodcastClient::ResolvePlayUrl(const std::string& podcast_id,
     std::string body;
     int status = 0;
     const std::string url = api_base + "/api/device/v1/podcasts/" +
-                            UrlEncode(podcast_id) + "/play";
+                            device_api::UrlEncode(podcast_id) + "/play";
 
     // 必须走 /play：它会把 Supabase 直链重写成同域代理
     // https://<api>/podcast-audio/sb/...，设备只需一次 TLS（同一域名）。
@@ -589,14 +504,15 @@ PodcastPlayInfo PodcastClient::ResolvePlayUrl(const std::string& podcast_id,
     if (!cJSON_IsObject(data)) {
         data = root;
     }
-    result.url = JsonString(data, "url", "play_url");
+    result.url = device_api::JsonString(data, "url", "play_url");
     if (result.url.empty()) {
-        result.url = JsonString(data, "signed_url");
+        result.url = device_api::JsonString(data, "signed_url");
     }
-    result.format = JsonString(data, "format");
-    result.expires_at = JsonString(data, "expires_at", "expiresAt");
+    result.format = device_api::JsonString(data, "format");
+    result.expires_at =
+        device_api::JsonString(data, "expires_at", "expiresAt");
     result.duration_seconds =
-        JsonInt(data, "duration_seconds", "duration");
+        device_api::JsonInt(data, "duration_seconds", "duration");
     cJSON_Delete(root);
 
     if (result.url.empty()) {
@@ -635,8 +551,7 @@ PodcastPlayInfo PodcastClient::ResolvePlayUrl(const std::string& podcast_id,
 }
 
 std::string PodcastClient::DeviceToken() {
-    Settings settings(kSettingsNs, false);
-    return settings.GetString(kKeyDeviceToken, CONFIG_PODCAST_DEVICE_TOKEN);
+    return device_api::ReadDeviceToken();
 }
 
 void PodcastClient::WarmUpHost(const std::string& url) {
@@ -663,4 +578,3 @@ bool PodcastClient::IsOwnHost(const std::string& url) {
 
 // 旧的"开机预取列表"实现已删除：没有任何调用点，且落盘格式缺少
 // `#<timestamp>` 头，与 LoadListCache 的约定不一致（一旦接回去每次都会判过期）。
-

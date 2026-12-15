@@ -63,7 +63,9 @@ constexpr uint32_t kColorListItemBgPressed = 0x2A3140;
 constexpr uint32_t kColorListItemActive = 0x2A3320;
 constexpr uint32_t kColorListBorder = 0x2E3542;
 
-constexpr int32_t kTitleY = 48;
+// 顶栏统一按 AGENTS：返回键 (20,18,64,64)、标题左对齐 x=100,y=32。
+constexpr int32_t kTitleX = 100;
+constexpr int32_t kTitleY = 32;
 constexpr int32_t kStatusY = 100;
 constexpr int32_t kVizY = 150;
 constexpr int32_t kVizW = 520;
@@ -73,7 +75,7 @@ constexpr int32_t kCtrlRowWidth = 520;
 constexpr int32_t kCtrlRowHeight = 120;
 constexpr int32_t kCtrlSideBtnSize = 80;
 constexpr int32_t kCtrlPlayBtnSize = 112;
-constexpr int32_t kHintBottomMargin = 16;
+constexpr int32_t kHintBottomMargin = 24;
 constexpr int kVolStep = 5;
 
 constexpr int kFftN = 256;
@@ -1445,7 +1447,8 @@ lv_obj_t* CreateRoundButton(lv_obj_t* parent, int32_t size, uint32_t bg_color,
 void BuildBackButton(lv_obj_t* scr) {
     lv_obj_t* back_btn = lv_button_create(scr);
     lv_obj_remove_style_all(back_btn);
-    lv_obj_set_size(back_btn, 72, 72);
+    // 顶栏统一按 AGENTS：返回键 (20,18,64,64)。
+    lv_obj_set_size(back_btn, 64, 64);
     lv_obj_set_style_bg_opa(back_btn, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(back_btn, lv_color_hex(0xFFFFFF),
                               Sel(LV_PART_MAIN, LV_STATE_PRESSED));
@@ -1453,7 +1456,7 @@ void BuildBackButton(lv_obj_t* scr) {
                             Sel(LV_PART_MAIN, LV_STATE_PRESSED));
     lv_obj_set_style_radius(back_btn, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(back_btn, 0, LV_PART_MAIN);
-    lv_obj_align(back_btn, LV_ALIGN_TOP_LEFT, 32, 36);
+    lv_obj_set_pos(back_btn, 20, 18);
     screen_swipe_back_ignore(back_btn, true);
 
     lv_obj_t* back_icon = lv_image_create(back_btn);
@@ -1464,10 +1467,10 @@ void BuildBackButton(lv_obj_t* scr) {
         back_btn, [](lv_event_t* /*e*/) { OnSwipeBack(); }, LV_EVENT_CLICKED,
         nullptr);
 
-    // 右上角「列表」入口
+    // 右上角「列表」入口：与返回键同高，按 AGENTS 顶栏动作按钮 (596,24,104,52)。
     lv_obj_t* list_btn = lv_button_create(scr);
     lv_obj_remove_style_all(list_btn);
-    lv_obj_set_size(list_btn, 96, 72);
+    lv_obj_set_size(list_btn, 104, 52);
     lv_obj_set_style_bg_opa(list_btn, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_color(list_btn, lv_color_hex(0xFFFFFF),
                               Sel(LV_PART_MAIN, LV_STATE_PRESSED));
@@ -1475,7 +1478,7 @@ void BuildBackButton(lv_obj_t* scr) {
                             Sel(LV_PART_MAIN, LV_STATE_PRESSED));
     lv_obj_set_style_radius(list_btn, 20, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(list_btn, 0, LV_PART_MAIN);
-    lv_obj_align(list_btn, LV_ALIGN_TOP_RIGHT, -24, 36);
+    lv_obj_set_pos(list_btn, 596, 24);
     screen_swipe_back_ignore(list_btn, true);
 
     lv_obj_t* list_lbl = lv_label_create(list_btn);
@@ -1495,11 +1498,12 @@ void BuildTitle(lv_obj_t* scr) {
     lv_obj_set_style_text_font(s_ui.lbl_title, &font_puhui_30_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ui.lbl_title, lv_color_hex(kColorTextPrimary),
                                 LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_ui.lbl_title, LV_TEXT_ALIGN_CENTER,
+    // 标题左对齐 x=100,y=32；宽度在右上「列表」按钮 (x=596) 前留 16px 间隙。
+    lv_obj_set_style_text_align(s_ui.lbl_title, LV_TEXT_ALIGN_LEFT,
                                 LV_PART_MAIN);
     lv_label_set_long_mode(s_ui.lbl_title, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_title, kPanelSize - 220);
-    lv_obj_align(s_ui.lbl_title, LV_ALIGN_TOP_MID, 0, kTitleY);
+    lv_obj_set_width(s_ui.lbl_title, kPanelSize - 240);
+    lv_obj_set_pos(s_ui.lbl_title, kTitleX, kTitleY);
     // 点标题也可打开台表
     lv_obj_add_flag(s_ui.lbl_title, LV_OBJ_FLAG_CLICKABLE);
     screen_swipe_back_ignore(s_ui.lbl_title, true);

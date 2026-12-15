@@ -16,6 +16,18 @@ bool AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
         ESP_LOGE(TAG, "Initialize failed: codec is null");
         return false;
     }
+    // 上一次 Deinitialize 若超时，fetch 任务可能还在销毁旧 AFE：必须等它确认完成，
+    // 不能因为 afe_data_ 还非空就直接 return true 把“正在销毁”的实例当可用。
+    if (!release_acked_.load(std::memory_order_acquire)) {
+        ESP_LOGW(TAG, "Initialize: waiting for previous AFE release handshake");
+        for (int i = 0; i < 200 && !release_acked_.load(std::memory_order_acquire); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!release_acked_.load(std::memory_order_acquire)) {
+            ESP_LOGE(TAG, "Initialize failed: previous AFE release not acknowledged");
+            return false;
+        }
+    }
     codec_ = codec;
     frame_samples_ = frame_duration_ms * 16000 / 1000;
 
@@ -80,9 +92,9 @@ bool AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
     {
         std::lock_guard<std::mutex> lock(afe_mutex_);
         if (afe_data_ != nullptr) {
-            // 已经初始化过（含上次 Deinitialize 超时、旧实例仍在的情况）：
-            // 撤销可能挂起的释放请求，复用现有实例；同时释放本次新建的 config。
-            release_requested_.store(false, std::memory_order_release);
+            // 上面已确认没有挂起的释放请求：这是仍然存活的实例（重复 Initialize），
+            // 保持幂等语义复用它；释放本次新建的 config。
+            ESP_LOGW(TAG, "Initialize: AFE already alive, reuse existing instance");
             afe_config_free(afe_config);
             return true;
         }
@@ -136,20 +148,35 @@ void AfeAudioProcessor::DestroyAfe() {
     release_requested_.store(false, std::memory_order_release);
 }
 
-void AfeAudioProcessor::Deinitialize() {
-    // 由 AFE 自己的 fetch 线程执行 destroy，避免 fetch 中途被释放。
-    xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
+bool AfeAudioProcessor::Deinitialize() {
+    // 先停采集并清 buffer，再由 AFE 自己的 fetch 线程执行 destroy，避免 fetch 中途
+    // 被释放。显式握手：fetch 任务处理 release_requested_ 后置 release_acked_ 确认，
+    // 这里等到确认（而不是只看 afe_data_ 是否为空、到点就放弃）。
+    Stop();
+    if (task_handle_ == nullptr) {
+        DestroyAfe();
+        release_acked_.store(true, std::memory_order_release);
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(afe_mutex_);
+        if (afe_data_ == nullptr) {
+            release_requested_.store(false, std::memory_order_release);
+            release_acked_.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    release_acked_.store(false, std::memory_order_release);
     release_requested_.store(true, std::memory_order_release);
-    for (int i = 0; i < 60; ++i) {
-        {
-            std::lock_guard<std::mutex> lock(afe_mutex_);
-            if (afe_data_ == nullptr) {
-                return;
-            }
+    // fetch_with_delay 最长 100ms + 任务轮询 50ms，正常 150ms 内完成；留 1s 余量。
+    for (int i = 0; i < 100; ++i) {
+        if (release_acked_.load(std::memory_order_acquire)) {
+            return true;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    ESP_LOGW(TAG, "Deinitialize: AFE release timed out");
+    ESP_LOGW(TAG, "Deinitialize: AFE release handshake timed out");
+    return false;
 }
 
 size_t AfeAudioProcessor::GetFeedSize() {
@@ -190,10 +217,12 @@ void AfeAudioProcessor::Start() {
             ESP_LOGW(TAG, "Start ignored: AFE not initialized");
             return;
         }
-        // 上一次 Deinitialize 若超时，销毁可能还没执行；这里撤销销毁请求并复用实例，
-        // 避免"新 Start"与"旧 Destroy"交错。若销毁已完成（afe_data_ 为空），
-        // 上面已提前返回，等下一次 Initialize 重建。
-        release_requested_.store(false, std::memory_order_release);
+        // 释放请求尚未完成时绝不能复用：fetch 任务随时会销毁它。让 Start 失败，
+        // 上层保持“未初始化”并走 Initialize 的握手/重建重试路径。
+        if (release_requested_.load(std::memory_order_acquire)) {
+            ESP_LOGW(TAG, "Start ignored: AFE release pending");
+            return;
+        }
         afe_iface_->reset_buffer(afe_data_);
     }
     xEventGroupSetBits(event_group_, PROCESSOR_RUNNING);
@@ -241,10 +270,13 @@ void AfeAudioProcessor::AudioProcessorTask() {
     }
 
     while (true) {
+        // 轮询间隔缩短到 50ms：Deinitialize 清运行位后能尽快进入释放分支。
         xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE,
-                            pdMS_TO_TICKS(200));
+                            pdMS_TO_TICKS(50));
         if (release_requested_.load(std::memory_order_acquire)) {
             DestroyAfe();
+            // 确认顺序：先清请求、再置 ack，Initialize 看到 ack 时 AFE 已销毁。
+            release_acked_.store(true, std::memory_order_release);
             continue;
         }
 
@@ -263,6 +295,7 @@ void AfeAudioProcessor::AudioProcessorTask() {
         auto res = iface->fetch_with_delay(data, pdMS_TO_TICKS(100));
         if (release_requested_.load(std::memory_order_acquire)) {
             DestroyAfe();
+            release_acked_.store(true, std::memory_order_release);
             continue;
         }
         if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {

@@ -57,6 +57,7 @@ public:
     void StartListening();
     void StopListening();
     void Reboot(const char* reason = "application_reboot");
+    bool IsShuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(Ota& ota, const std::string& url = "");
     bool CanEnterSleepMode();
@@ -92,6 +93,11 @@ private:
 
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
+    // Reboot 串行化：任一任务提交后其它任务只能等待重启，不能继续跑业务。
+    std::mutex reboot_mutex_;
+    bool reboot_committed_ = false;
+    // 置位后协议回调与 Schedule 全部提前返回，由主循环串行 teardown。
+    std::atomic<bool> shutting_down_{false};
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
@@ -116,6 +122,7 @@ private:
     uint32_t voice_ui_pending_retry_epoch_ = 0;
 
     void SyncVoiceUiSession();
+    void RunRebootTeardown(const std::string& reason);
     void TearDownVoiceAudioPaths(bool release_wake_word);
     void SoftStopVoiceAudioPaths();
     void ParkVoiceUiProtocol();

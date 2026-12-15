@@ -4,162 +4,54 @@
 #include <mutex>
 #include <string>
 
-#include "utils/api_gate.h"
-#include "board.h"
+#include "utils/device_api_client.h"
 #include "cJSON.h"
 #include "esp_log.h"
-#include "http.h"
-#include "settings.h"
-#include "system_info.h"
 
 namespace {
 
 constexpr const char* TAG = "CheckinClient";
-constexpr const char* kSettingsNs = "podcast";
-constexpr const char* kKeyDeviceToken = "device_token";
-constexpr const char* kApiBase = "https://www.yi-edu.com";
 constexpr int kHttpTimeoutMs = 8000;
+constexpr size_t kMaxResponseBytes = 128 * 1024;
 
 std::mutex s_http_mutex;
 
-const char* JsonString(const cJSON* object, const char* key) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-bool JsonBool(const cJSON* object, const char* key, bool fallback = false) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    if (cJSON_IsBool(item)) {
-        return cJSON_IsTrue(item);
-    }
-    if (cJSON_IsNumber(item)) {
-        return item->valueint != 0;
-    }
-    return fallback;
-}
-
-std::string FriendlyError(const char* code, int status) {
-    const std::string value = code != nullptr ? code : "";
-    if (value == "device_unauthorized") {
-        return "设备未授权，请联系老师";
-    }
-    if (value == "task_not_found") {
-        return "这条打卡已经不存在，刷新看看";
-    }
-    if (value == "invalid_request") {
-        return "请求参数有误，稍后重试";
-    }
-    if (!value.empty() && value.compare(0, 7, "http://") != 0 &&
-        value.compare(0, 8, "https://") != 0) {
-        return value;
-    }
-    if (status == 401 || status == 403) {
-        return "设备未授权，请联系老师";
-    }
-    if (status == 404) {
-        return "打卡服务还没开通，稍后再试";
-    }
-    if (status >= 500) {
-        return "打卡服务暂时不可用，稍后再试";
-    }
-    return "打卡服务返回 HTTP " + std::to_string(status);
-}
-
-bool LoadDeviceToken(std::string& token, std::string& error) {
-    Settings settings(kSettingsNs, false);
-    token = settings.GetString(kKeyDeviceToken, CONFIG_PODCAST_DEVICE_TOKEN);
-    if (token.empty()) {
-        error = "设备未绑定\n请联系管理员配置";
-        return false;
-    }
-    return true;
-}
-
-std::string UrlEncode(const std::string& raw) {
-    static const char* kHex = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(raw.size() * 3);
-    for (unsigned char ch : raw) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' ||
-            ch == '~') {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[ch >> 4]);
-            out.push_back(kHex[ch & 0x0F]);
-        }
-    }
-    return out;
-}
+// 业务码 → 中文（后端未带中文 error 时兜底；后端中文 error 优先）。
+const device_api::CodeText kErrorCodes[] = {
+    {"device_unauthorized", "设备未授权，请联系老师"},
+    {"task_not_found", "这条打卡已经不存在，刷新看看"},
+    {"invalid_request", "请求参数有误，稍后重试"},
+};
+const device_api::ErrorPolicy kErrorPolicy = {
+    kErrorCodes,
+    sizeof(kErrorCodes) / sizeof(kErrorCodes[0]),
+    "打卡服务还没开通，稍后再试",
+    nullptr,
+};
 
 bool HttpRequest(const char* method, const std::string& path,
                  const std::string& token, const char* content_type,
                  std::string content, std::string& body, int& status,
                  std::string& error) {
-    std::lock_guard<std::mutex> lock(s_http_mutex);
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        error = "网络未连接";
-        return false;
-    }
-    std::lock_guard<std::mutex> gate(api_gate::Mutex());
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        error = "创建网络请求失败";
-        return false;
-    }
+    device_api::ApiRequest request;
+    request.method = method;
+    request.url = std::string(device_api::kDefaultApiBase) + path;
+    request.token = token;
+    request.content = std::move(content);
+    request.content_type = content_type;
+    request.timeout_ms = kHttpTimeoutMs;
+    request.max_body_bytes = kMaxResponseBytes;
+    request.mutex = &s_http_mutex;
+    request.gate = device_api::ApiRequest::Gate::kBlocking;
+    request.service = "打卡";
+    request.policy = &kErrorPolicy;
 
-    const std::string url = std::string(kApiBase) + path;
-    http->SetTimeout(kHttpTimeoutMs);
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
-    http->SetHeader("Connection", "close");
-    http->SetHeader("Authorization", "Bearer " + token);
-    if (content_type != nullptr) {
-        http->SetHeader("Content-Type", content_type);
-    }
-    if (!content.empty()) {
-        http->SetContent(std::move(content));
-    }
-    if (!http->Open(method, url)) {
-        error = "连接打卡服务失败";
-        return false;
-    }
-
-    status = http->GetStatusCode();
-    body.clear();
-    char chunk[2048];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取打卡服务响应失败";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 128 * 1024) {
-            break;
-        }
-    }
-    http->Close();
-
-    if (status >= 200 && status < 300) {
-        return true;
-    }
-    cJSON* root = cJSON_Parse(body.c_str());
-    const char* detail = nullptr;
-    if (root != nullptr) {
-        detail = JsonString(root, "error");
-    }
-    error = FriendlyError(detail, status);
-    if (root != nullptr) {
-        cJSON_Delete(root);
-    }
-    return false;
+    device_api::ApiResponse response;
+    const bool ok = device_api::Call(request, response);
+    status = response.status;
+    body = std::move(response.body);
+    error = std::move(response.error);
+    return ok;
 }
 
 void ParseTask(const cJSON* item, std::vector<CheckinTask>& out) {
@@ -167,13 +59,13 @@ void ParseTask(const cJSON* item, std::vector<CheckinTask>& out) {
         return;
     }
     CheckinTask task;
-    task.id = JsonString(item, "id");
-    task.text = JsonString(item, "text");
+    task.id = device_api::JsonString(item, "id");
+    task.text = device_api::JsonString(item, "text");
     if (task.text.empty()) {
-        task.text = JsonString(item, "title");
+        task.text = device_api::JsonString(item, "title");
     }
-    task.done = JsonBool(item, "done", false);
-    task.done_at = JsonString(item, "done_at");
+    task.done = device_api::JsonBool(item, "done");
+    task.done_at = device_api::JsonString(item, "done_at");
     if (task.id.empty() || task.text.empty()) {
         return;
     }
@@ -186,9 +78,9 @@ void ParsePeriod(const cJSON* root, CheckinPeriod& period) {
         period.valid = false;
         return;
     }
-    period.start = JsonString(item, "start");
-    period.end = JsonString(item, "end");
-    period.label = JsonString(item, "label");
+    period.start = device_api::JsonString(item, "start");
+    period.end = device_api::JsonString(item, "end");
+    period.label = device_api::JsonString(item, "label");
     period.valid = !period.label.empty() || !period.start.empty();
 }
 
@@ -211,12 +103,12 @@ bool CheckinClient::Fetch(const std::string& date,
                           CheckinPeriod& period, std::string& error) {
     error.clear();
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
     std::string path = "/api/device/v1/checkin/tasks";
     if (!date.empty()) {
-        path += "?date=" + UrlEncode(date);
+        path += "?date=" + device_api::UrlEncode(date);
     }
     std::string body;
     int status = 0;
@@ -252,7 +144,7 @@ bool CheckinClient::SetDone(const std::string& id, bool done,
                             std::string& error) {
     error.clear();
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
     cJSON* payload = cJSON_CreateObject();
@@ -265,7 +157,7 @@ bool CheckinClient::SetDone(const std::string& id, bool done,
     std::string body;
     int status = 0;
     const std::string path =
-        "/api/device/v1/checkin/tasks/" + UrlEncode(id) + "/check";
+        "/api/device/v1/checkin/tasks/" + device_api::UrlEncode(id) + "/check";
     return HttpRequest("POST", path, token, "application/json",
                        std::move(content), body, status, error);
 }

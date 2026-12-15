@@ -1203,6 +1203,9 @@ void rebuild_nearby_list_now() {
         lv_obj_set_style_text_color(right, lv_color_hex(kColorSubtle), LV_PART_MAIN);
         lv_obj_set_style_text_font(right, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_align(right, LV_ALIGN_RIGHT_MID, 0, 0);
+
+        // 扫描结果行是动态重建的，补上手势冒泡，右滑返回才能在行上起手。
+        screen_enable_gesture_bubble_recursive(item);
     }
 }
 
@@ -1432,6 +1435,9 @@ void rebuild_saved_list_now() {
         lv_obj_set_style_text_color(del_lbl, lv_color_hex(kColorText), LV_PART_MAIN);
         lv_obj_set_style_text_font(del_lbl, &font_puhui_20_4, LV_PART_MAIN);
         lv_obj_center(del_lbl);
+
+        // 已保存行同样动态重建，补手势冒泡（含行内「设为默认」「删除」按钮）。
+        screen_enable_gesture_bubble_recursive(row);
     }
 }
 

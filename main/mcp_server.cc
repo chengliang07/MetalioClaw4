@@ -336,14 +336,16 @@ void McpServer::AddCommonTools() {
         "1. \u76f8\u5bf9\u65f6\u95f4\uff1a\u4f20 minutes\uff08\u5982\u201c\u51e0\u5206\u949f\u540e\u201d\uff09\n"
         "2. \u7edd\u5bf9\u65f6\u95f4\uff1a\u4f20 hour \u548c minute\uff08\u5982\u201c\u660e\u5929\u65e9\u4e0a\u4e03\u70b9\u201d\uff09\uff0c"
         "daily=true \u8868\u793a\u6bcf\u5929\u91cd\u590d\u3002\n"
-        "label \u662f\u63d0\u9192\u5185\u5bb9\uff08\u5982\u201c\u559d\u6c34\u201d\uff09\u3002\u8bbe\u7f6e\u6210\u529f\u540e\u8bf7\u544a\u8bc9\u7528\u6237\u5177\u4f53\u65f6\u95f4\u3002",
+        "label \u662f\u63d0\u9192\u5185\u5bb9\uff08\u5982\u201c\u559d\u6c34\u201d\uff09\u3002\u8bbe\u7f6e\u6210\u529f\u540e\u8bf7\u544a\u8bc9\u7528\u6237\u5177\u4f53\u65f6\u95f4\u3002"
+        "\u5176\u4f59\u53c2\u6570\u53ef\u7701\u7565\uff1bminutes \u4e0e hour \u4e8c\u9009\u4e00\u3002",
         PropertyList({
-            // 最小值取 0：模型不会把 1 当成默认值，避免"8点"被当成 1 分钟
-            Property("minutes", kPropertyTypeInteger, 0, 1440),
-            Property("hour", kPropertyTypeInteger, 0, 23),
-            Property("minute", kPropertyTypeInteger, 0, 59),
-            Property("daily", kPropertyTypeBoolean),
-            Property("label", kPropertyTypeString)
+            // minutes / hour 二选一：都是可选参数，用默认值表达“未提供”。
+            // hour=-1 表示未指定绝对时间；minutes 默认 0 表示不按相对时间。
+            Property("minutes", kPropertyTypeInteger, 0, 0, 1440),
+            Property("hour", kPropertyTypeInteger, -1, -1, 23),
+            Property("minute", kPropertyTypeInteger, 0, 0, 59),
+            Property("daily", kPropertyTypeBoolean, false),
+            Property("label", kPropertyTypeString, std::string(""))
         }),
         [](const PropertyList& properties) -> ReturnValue {
             ESP_LOGI("AlarmTool", "A1 enter");
@@ -357,20 +359,22 @@ void McpServer::AddCommonTools() {
             int64_t at = 0;
             int id = -1;
             int minutes = 0;
-            int hour = 0;
+            int hour = -1;
             int minute = 0;
             bool daily = false;
+            TryGet(properties, "minutes", &minutes);
+            TryGet(properties, "hour", &hour);
+            TryGet(properties, "minute", &minute);
+            TryGet(properties, "daily", &daily);
             ESP_LOGI("AlarmTool", "A3 parsed min=%d hour=%d label_len=%u", minutes,
                      hour, (unsigned)label.size());
-            // 先判绝对时间：模型常把 minutes 填成 schema 最小值 1，
-            // 导致"明天八点"被当成"1 分钟后"。
-            if (TryGet(properties, "hour", &hour)) {
-                TryGet(properties, "minute", &minute);
-                TryGet(properties, "daily", &daily);
+            // hour >= 0 优先走绝对时间；否则 minutes > 0 走相对时间。
+            // 两者都未提供时 id 保持 -1，走下面的参数错误提示。
+            if (hour >= 0) {
                 ESP_LOGI("AlarmTool", "A4 SetAtTime(%d:%d daily=%d)", hour,
                          minute, daily ? 1 : 0);
                 id = svc.SetAtTime(hour, minute, daily, label, &at);
-            } else if (TryGet(properties, "minutes", &minutes) && minutes > 0) {
+            } else if (minutes > 0) {
                 ESP_LOGI("AlarmTool", "A4 call SetAfterMinutes(%d)", minutes);
                 id = svc.SetAfterMinutes(minutes, label, &at);
             }
@@ -391,16 +395,21 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.alarm.cancel",
-        "\u53d6\u6d88\u95f9\u949f\u3002\u4f20 id \u53d6\u6d88\u6307\u5b9a\u95f9\u949f\uff1ball=true \u53d6\u6d88\u5168\u90e8\u3002",
+        "\u53d6\u6d88\u95f9\u949f\u3002\u4f20 id \u53d6\u6d88\u6307\u5b9a\u95f9\u949f\uff1ball=true \u53d6\u6d88\u5168\u90e8\u3002"
+        "id \u4e0e all \u81f3\u5c11\u4f20\u4e00\u4e2a\u3002",
         PropertyList({
-            Property("id", kPropertyTypeInteger, 0, 999),
-            Property("all", kPropertyTypeBoolean)
+            // id/all 都是可选参数；都不传时不默认取消全部，避免误删。
+            Property("id", kPropertyTypeInteger, 0, 0, 999),
+            Property("all", kPropertyTypeBoolean, false)
         }),
         [](const PropertyList& properties) -> ReturnValue {
             int id = 0;
             bool all = false;
             TryGet(properties, "id", &id);
             TryGet(properties, "all", &all);
+            if (!all && id <= 0) {
+                return std::string("\u8bf7\u63d0\u4f9b\u8981\u53d6\u6d88\u7684\u95f9\u949f id\uff0c\u6216\u4f20 all=true \u53d6\u6d88\u5168\u90e8\u3002");
+            }
             int count = 0;
             AlarmService::Get().Cancel(all ? 0 : id, &count);
             char buf[96];
@@ -460,9 +469,12 @@ void McpServer::AddUserOnlyTools() {
         });
 
     // Firmware upgrade
-    AddUserOnlyTool("self.upgrade_firmware", "Upgrade firmware from a specific URL. This will download and install the firmware, then reboot the device.",
+    AddUserOnlyTool("self.upgrade_firmware",
+        "Submit an asynchronous firmware upgrade from a specific https:// URL. "
+        "The device downloads, installs, and reboots in the background; this call returns after the upgrade is submitted.",
         PropertyList({
-            Property("url", kPropertyTypeString, "The URL of the firmware binary file to download and install")
+            // url 是必填参数：此前误把描述文本当成了默认值。
+            Property("url", kPropertyTypeString)
         }),
         [this](const PropertyList& properties) -> ReturnValue {
             auto url = properties["url"].value<std::string>();
@@ -483,7 +495,8 @@ void McpServer::AddUserOnlyTools() {
                 }
             });
             
-            return true;
+            // 升级在主循环异步执行；明确告诉调用方已提交，而不是“已完成”。
+            return std::string("\u5df2\u63d0\u4ea4\u5f02\u6b65\u5347\u7ea7");
         });
 
     // Display control
@@ -773,12 +786,28 @@ void McpServer::ReplyResult(int id, const std::string& result) {
 }
 
 void McpServer::ReplyError(int id, const std::string& message) {
-    std::string payload = "{\"jsonrpc\":\"2.0\",\"id\":";
-    payload += std::to_string(id);
-    payload += ",\"error\":{\"message\":\"";
-    payload += message;
-    payload += "\"}}";
-    Application::GetInstance().SendMcpMessage(payload);
+    // 用 cJSON 构造，避免 message 里的引号/反斜杠/换行破坏 JSON。
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        ESP_LOGE(TAG, "ReplyError: failed to create JSON object");
+        return;
+    }
+    cJSON_AddStringToObject(root, "jsonrpc", "2.0");
+    cJSON_AddNumberToObject(root, "id", id);
+    cJSON* error = cJSON_CreateObject();
+    if (error == nullptr) {
+        cJSON_Delete(root);
+        ESP_LOGE(TAG, "ReplyError: failed to create error object");
+        return;
+    }
+    cJSON_AddStringToObject(error, "message", message.c_str());
+    cJSON_AddItemToObject(root, "error", error);
+    char* json_str = cJSON_PrintUnformatted(root);
+    if (json_str != nullptr) {
+        Application::GetInstance().SendMcpMessage(json_str);
+        cJSON_free(json_str);
+    }
+    cJSON_Delete(root);
 }
 
 void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_only_tools) {

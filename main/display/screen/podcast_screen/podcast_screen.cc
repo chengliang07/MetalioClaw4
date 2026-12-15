@@ -32,6 +32,7 @@
 #include "podcast_client.h"
 #include "podcast_player.h"
 #include "podcast_types.h"
+#include "screen_util.h"
 #include "SdCardManager.hpp"
 
 LV_FONT_DECLARE(font_puhui_20_4);
@@ -1405,6 +1406,9 @@ void RebuildList() {
                                         LV_PART_MAIN);
             screen_make_input_passive(badge);
         }
+        // 行是在 SCREEN_LOADED 之后动态重建的，补上手势冒泡，右滑返回才不会
+        // 被行/行内子控件吃掉。
+        screen_enable_gesture_bubble_recursive(row);
     }
     if (visible_count == 0) {
         // 当前分类没有节目：给出空态和刷新入口，而不是一片空白。

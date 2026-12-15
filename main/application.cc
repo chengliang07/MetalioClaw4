@@ -613,16 +613,25 @@ void Application::Start() {
     }
 
     protocol_->OnConnected([this]() {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         DismissAlert();
         // MQTT 等首次连上服务端即视为协议可用，补做版本有效性确认（回滚保护）。
         MarkFirmwareValid("protocol connected");
     });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
     protocol_->OnDisconnected([this]() {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         // 通道中途断开时如果仍停在 listening，麦克风会一直往空通道推流，
         // 表现为“聆听中但说话没反应”。这里统一退回 idle，等自动重连。
         Schedule([this]() {
@@ -641,6 +650,9 @@ void Application::Start() {
         });
     });
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         if (aborted_) {
             // 抑制窗过期就恢复接收，避免 aborted_ 永久为真把下行音频全丢掉。
             if (esp_timer_get_time() >= abort_suppress_until_us_.load()) {
@@ -655,6 +667,9 @@ void Application::Start() {
         }
     });
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         board.SetPowerSaveMode(false);
         // 音频通道成功打开说明握手/协议链路健康；若 Start() 阶段协议未起来，这里兜底确认版本。
         MarkFirmwareValid("audio channel opened");
@@ -664,6 +679,9 @@ void Application::Start() {
         }
     });
     protocol_->OnAudioChannelClosed([this, &board]() {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         board.SetPowerSaveMode(true);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -674,6 +692,9 @@ void Application::Start() {
         });
     });
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (!cJSON_IsString(type)) {
@@ -940,6 +961,11 @@ void Application::Start() {
 void Application::Schedule(std::function<void()> callback) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // 重启/销毁协议期间不再接收新任务，避免 teardown 之后仍有回调访问已释放对象。
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            ESP_LOGD(TAG, "Schedule dropped: application is shutting down");
+            return;
+        }
         main_tasks_.push_back(std::move(callback));
     }
     xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
@@ -1252,25 +1278,20 @@ void Application::SetDeviceState(DeviceState state) {
 #endif
 }
 
-void Application::Reboot(const char* reason) {
-    // 远程驱动的重启在"连续短命重启"期间直接忽略，避免风暴
-    // （真机现象：连上 WiFi 后自己重启几遍才恢复）。
-    const bool remote_driven =
-        (reason != nullptr) &&
-        (std::strcmp(reason, "server_command_reboot") == 0 ||
-         std::strcmp(reason, "mcp_self_reboot") == 0);
-    if (remote_driven && RebootStorm::ShouldSuppress()) {
-        ESP_LOGW(TAG, "reboot suppressed (reason=%s, storm guard active)",
-                 reason);
-        return;
-    }
-    RebootStorm::NoteReboot();
-    ESP_LOGI(TAG, "Rebooting...");
+// 真正的串行收尾：只在主循环（或主循环投递的任务）里执行，
+// 保证 protocol_ / audio_service_ 的销毁不会与主循环其它任务并发。
+void Application::RunRebootTeardown(const std::string& reason) {
+    ESP_LOGI(TAG, "Rebooting... (reason=%s)", reason.c_str());
     ESP_LOGW(TAG, "REBOOT_REASON=application_reboot");
-    RebootReason::Set(reason != nullptr ? reason : "application_reboot");
+    RebootReason::Set(reason.c_str());
     // 重启前关背光，避免过渡花屏/蓝屏；不写 NVS，下次启动仍按原亮度恢复。
     if (Backlight* bl = Board::GetInstance().GetBacklight()) {
         bl->SetBrightness(0, false);
+    }
+    // 销毁协议前清空待执行的主循环任务，避免协议释放后仍有任务访问 protocol_。
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        main_tasks_.clear();
     }
     // Disconnect the audio channel
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -1300,6 +1321,73 @@ void Application::Reboot(const char* reason) {
     Settings::Flush(2000);
 
     esp_restart();
+}
+
+void Application::Reboot(const char* reason) {
+    const char* reason_ptr = (reason != nullptr) ? reason : "application_reboot";
+    const std::string reason_str(reason_ptr);
+
+    bool already_committed = false;
+    {
+        std::unique_lock<std::mutex> lock(reboot_mutex_);
+        if (reboot_committed_) {
+            already_committed = true;
+        } else {
+            // 远程驱动的重启在"连续短命重启"期间直接忽略，避免风暴
+            // （真机现象：连上 WiFi 后自己重启几遍才恢复）。
+            const bool remote_driven =
+                (std::strcmp(reason_ptr, "server_command_reboot") == 0 ||
+                 std::strcmp(reason_ptr, "mcp_self_reboot") == 0);
+            if (remote_driven && RebootStorm::ShouldSuppress()) {
+                ESP_LOGW(TAG, "reboot suppressed (reason=%s, storm guard active)",
+                         reason_ptr);
+                return;
+            }
+            RebootStorm::NoteReboot();
+            reboot_committed_ = true;
+            // 先置原子关闭标志：协议回调/新 Schedule 立即失效，主循环随后串行收尾。
+            shutting_down_.store(true, std::memory_order_release);
+        }
+    }
+
+    if (already_committed) {
+        // 另一个任务已经提交重启。若当前就在主循环，必须由主循环接管收尾，
+        // 否则主循环在这里等待而投递的 teardown 无人执行，会卡死。
+        if (main_event_loop_task_handle_ == nullptr ||
+            xTaskGetCurrentTaskHandle() == main_event_loop_task_handle_) {
+            ESP_LOGW(TAG, "Reboot already committed, main loop takes over teardown (reason=%s)",
+                     reason_ptr);
+            RunRebootTeardown(reason_str);
+            return;
+        }
+        // 非主循环任务不能继续执行后续业务逻辑，等主循环完成重启。
+        ESP_LOGW(TAG, "Reboot already in progress, waiting for restart (reason=%s)",
+                 reason_ptr);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    if (main_event_loop_task_handle_ == nullptr ||
+        xTaskGetCurrentTaskHandle() == main_event_loop_task_handle_) {
+        // 主循环自身发起的重启：同线程直接串行 teardown。
+        RunRebootTeardown(reason_str);
+        return;
+    }
+
+    // 非主循环线程（网络切换 worker、启动期 OTA 等）不能直接 protocol_.reset()，
+    // 投递到主循环执行 teardown；当前任务阻塞等待重启，避免继续使用即将销毁的对象。
+    ESP_LOGI(TAG, "Reboot requested from non-main task, dispatch teardown to main loop");
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        main_tasks_.push_back([this, reason_str]() {
+            RunRebootTeardown(reason_str);
+        });
+    }
+    xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
 }
 
 bool Application::UpgradeFirmware(Ota& ota, const std::string& url) {

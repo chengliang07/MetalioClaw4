@@ -21,7 +21,7 @@ public:
     ~AfeAudioProcessor();
 
     bool Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) override;
-    void Deinitialize() override;
+    bool Deinitialize() override;
     void Feed(std::vector<int16_t>&& data) override;
     void Start() override;
     void Stop() override;
@@ -39,6 +39,9 @@ private:
     esp_afe_sr_data_t* afe_data_ = nullptr;
     std::mutex afe_mutex_;
     std::atomic<bool> release_requested_{false};
+    // 释放握手：Deinitialize 清 release_acked_ 并发起 release_requested_，
+    // fetch 任务销毁 AFE 后置 release_acked_ 确认；Initialize 必须等确认完成。
+    std::atomic<bool> release_acked_{true};
     TaskHandle_t task_handle_ = nullptr;
     std::function<void(std::vector<int16_t>&& data)> output_callback_;
     std::function<void(bool speaking)> vad_state_change_callback_;

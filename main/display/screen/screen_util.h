@@ -34,6 +34,14 @@ void screen_attach_swipe_back(lv_obj_t* scr, screen_swipe_back_cb_t on_back);
 // the typical caller is "the whole slider widget including its knob".
 void screen_swipe_back_ignore(lv_obj_t* obj, bool recursive = true);
 
+// Recursively enable LV_OBJ_FLAG_GESTURE_BUBBLE / LV_OBJ_FLAG_EVENT_BUBBLE on
+// `obj` and all of its descendants. screen_attach_swipe_back() already walks
+// the screen tree once on SCREEN_LOADED, but rows / buttons created later
+// (list rebuilds, async refreshes) would miss the flags and swallow swipes
+// that start on them. Call this right after creating such dynamic rows so
+// right-swipe-to-back still works everywhere on the page.
+void screen_enable_gesture_bubble_recursive(lv_obj_t* obj);
+
 // ---------------------------------------------------------------------------
 // Screen lifecycle hooks
 //

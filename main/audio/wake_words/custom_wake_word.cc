@@ -4,6 +4,7 @@
 #include "assets.h"
 
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
@@ -28,24 +29,32 @@ CustomWakeWord::CustomWakeWord()
 // 这里把析构里的清理提取出来，Deinitialize() 与析构共用，且可重复调用。
 void CustomWakeWord::Deinitialize() {
     running_ = false;
-    // 编码任务直接引用 this 的成员（wake_word_mutex_/wake_word_opus_ 及 PCM 帧），
-    // 必须先等它退出，再释放模型/缓冲，否则析构期间会踩已释放内存。
-    for (int i = 0; i < 200 && encode_task_running_.load(std::memory_order_acquire); ++i) {
+    deinitializing_.store(true, std::memory_order_release);
+    // 先 join 编码任务：它直接引用 this 的成员（wake_word_mutex_/wake_word_opus_
+    // 及 PCM 帧），必须先等它退出，再释放模型/缓冲，否则析构期间会踩已释放内存。
+    // 正常情况下编码 2 秒 PCM 只需几十毫秒，这里留 5s 余量。
+    for (int i = 0; i < 500 && encode_task_running_.load(std::memory_order_acquire); ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (encode_task_running_.load(std::memory_order_acquire)) {
-        ESP_LOGW(TAG, "Deinitialize: encode task still running");
+        ESP_LOGW(TAG, "Deinitialize: encode task still running after 5s");
     }
 
-    if (multinet_model_data_ != nullptr && multinet_ != nullptr) {
-        multinet_->destroy(multinet_model_data_);
+    if (multinet_model_data_ != nullptr) {
+        if (multinet_ != nullptr) {
+            multinet_->destroy(multinet_model_data_);
+        }
         multinet_model_data_ = nullptr;
     }
+    multinet_ = nullptr;
+    mn_name_ = nullptr;
 
-    if (models_ != nullptr) {
+    // 只释放自己 esp_srmodel_init 的模型；上层传入的 models_list 归上层所有。
+    if (models_owned_ && models_ != nullptr) {
         esp_srmodel_deinit(models_);
-        models_ = nullptr;
     }
+    models_ = nullptr;
+    models_owned_ = false;
 }
 
 CustomWakeWord::~CustomWakeWord() {
@@ -101,16 +110,38 @@ void CustomWakeWord::ParseWakenetModelConfig() {
 
 
 bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
+    if (codec == nullptr) {
+        ESP_LOGE(TAG, "Initialize failed: codec is null");
+        return false;
+    }
+    if (multinet_model_data_ != nullptr) {
+        ESP_LOGW(TAG, "Initialize skipped: multinet already exists");
+        return true;
+    }
+    deinitializing_.store(false, std::memory_order_release);
     codec_ = codec;
     commands_.clear();
 
-    if (models_list == nullptr) {
-        language_ = "cn";
-        models_ = esp_srmodel_init("model");
-    } else {
-        models_ = models_list;
-        ParseWakenetModelConfig();
+    // models_ 只在首次获取；初始化失败时下面会清掉自有模型，重试时重新加载。
+    if (models_ == nullptr) {
+        if (models_list == nullptr) {
+            language_ = "cn";
+            models_ = esp_srmodel_init("model");
+            models_owned_ = (models_ != nullptr);
+        } else {
+            models_ = models_list;
+            models_owned_ = false;
+            ParseWakenetModelConfig();
+        }
     }
+    // 失败回收：只释放自己 esp_srmodel_init 的模型；上层传入的 models_list 归上层。
+    auto release_models_on_failure = [this]() {
+        if (models_owned_ && models_ != nullptr) {
+            esp_srmodel_deinit(models_);
+        }
+        models_ = nullptr;
+        models_owned_ = false;
+    };
 
 #ifdef CONFIG_CUSTOM_WAKE_WORD
     // 正常启动时 application 会传入 model 分区模型列表，从而走 index.json 分支，
@@ -124,6 +155,7 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
 
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
+        release_models_on_failure();
         return false;
     }
 
@@ -136,11 +168,24 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     if (mn_name_ == nullptr) {
         ESP_LOGE(TAG, "Failed to initialize multinet, mn_name is nullptr");
         ESP_LOGI(TAG, "Please refer to https://pcn7cs20v8cr.feishu.cn/wiki/CpQjwQsCJiQSWSkYEvrcxcbVnwh to add custom wake word");
+        release_models_on_failure();
         return false;
     }
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
+    if (multinet_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to get multinet handle for %s", mn_name_);
+        mn_name_ = nullptr;
+        release_models_on_failure();
+        return false;
+    }
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+    if (multinet_model_data_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create multinet model %s", mn_name_);
+        multinet_ = nullptr;
+        release_models_on_failure();
+        return false;
+    }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
@@ -263,6 +308,10 @@ void CustomWakeWord::EncodeWakeWordData() {
     // 原实现复用一块静态栈 + 固定任务缓冲，且不等待上一次编码任务结束：
     // 连续唤醒或析构时可能踩栈/踩已释放内存；这里改为每次动态创建任务，
     // 启动前先等上一次任务退出，并把 PCM 帧整体搬走，避免与 Feed 并发读写。
+    if (deinitializing_.load(std::memory_order_acquire)) {
+        ESP_LOGW(TAG, "EncodeWakeWordData skipped: deinitializing");
+        return;
+    }
     for (int i = 0; i < 200 && encode_task_running_.load(std::memory_order_acquire); ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -298,38 +347,47 @@ void CustomWakeWord::EncodeWakeWordData() {
 
     encode_task_running_.store(true, std::memory_order_release);
     const size_t stack_size = 4096 * 7;
-    BaseType_t created = xTaskCreate(
-        [](void* arg) {
-            auto* ctx = static_cast<EncodeContext*>(arg);
-            auto* self = ctx->self;
-            {
-                auto start_time = esp_timer_get_time();
-                auto encoder = std::make_unique<OpusEncoderWrapper>(16000, 1, OPUS_FRAME_DURATION_MS);
-                encoder->SetComplexity(0); // 0 is the fastest
+    // 28KB 编码栈没必要占内部 RAM：优先放 PSRAM（同 AfeWakeWord），拿不到再退回
+    // 内部 RAM。xTaskCreateWithCaps 创建的栈必须用 vTaskDeleteWithCaps 归还。
+    auto encode_task = [](void* arg) {
+        auto* ctx = static_cast<EncodeContext*>(arg);
+        auto* self = ctx->self;
+        {
+            auto start_time = esp_timer_get_time();
+            auto encoder = std::make_unique<OpusEncoderWrapper>(16000, 1, OPUS_FRAME_DURATION_MS);
+            encoder->SetComplexity(0); // 0 is the fastest
 
-                int packets = 0;
-                for (auto& pcm : ctx->frames) {
-                    encoder->Encode(std::move(pcm), [self](std::vector<uint8_t>&& opus) {
-                        std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
-                        self->wake_word_opus_.emplace_back(std::move(opus));
-                        self->wake_word_cv_.notify_all();
-                    });
-                    packets++;
-                }
-
-                auto end_time = esp_timer_get_time();
-                ESP_LOGI(TAG, "Encode wake word opus %d packets in %ld ms", packets, (long)((end_time - start_time) / 1000));
-
-                std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
-                self->wake_word_opus_.push_back(std::vector<uint8_t>());
-                self->wake_word_cv_.notify_all();
+            int packets = 0;
+            for (auto& pcm : ctx->frames) {
+                encoder->Encode(std::move(pcm), [self](std::vector<uint8_t>&& opus) {
+                    std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
+                    self->wake_word_opus_.emplace_back(std::move(opus));
+                    self->wake_word_cv_.notify_all();
+                });
+                packets++;
             }
-            delete ctx;
-            self->wake_word_encode_task_ = nullptr;
-            self->encode_task_running_.store(false, std::memory_order_release);
-            vTaskDelete(NULL);
-        },
-        "encode_wake_word", stack_size, ctx, 2, &wake_word_encode_task_);
+
+            auto end_time = esp_timer_get_time();
+            ESP_LOGI(TAG, "Encode wake word opus %d packets in %ld ms", packets, (long)((end_time - start_time) / 1000));
+
+            std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
+            self->wake_word_opus_.push_back(std::vector<uint8_t>());
+            self->wake_word_cv_.notify_all();
+        }
+        delete ctx;
+        self->wake_word_encode_task_ = nullptr;
+        self->encode_task_running_.store(false, std::memory_order_release);
+        vTaskDeleteWithCaps(NULL);
+    };
+    BaseType_t created = xTaskCreateWithCaps(
+        encode_task, "encode_wake_word", stack_size, ctx, 2,
+        &wake_word_encode_task_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (created != pdPASS) {
+        ESP_LOGW(TAG, "psram encode stack alloc failed, fallback to internal");
+        created = xTaskCreateWithCaps(
+            encode_task, "encode_wake_word", stack_size, ctx, 2,
+            &wake_word_encode_task_, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (created != pdPASS) {
         ESP_LOGE(TAG, "Failed to create wake word encode task");
         delete ctx;

@@ -46,6 +46,9 @@ private:
     esp_mn_iface_t* multinet_ = nullptr;
     model_iface_data_t* multinet_model_data_ = nullptr;
     srmodel_list_t *models_ = nullptr;
+    // models_ 是否由本对象 esp_srmodel_init 创建（true 才允许 Deinitialize 释放；
+    // 上层传入的 models_list 归 models_list 所有者，不能在这里 deinit）。
+    bool models_owned_ = false;
     char* mn_name_ = nullptr;
     std::string language_ = "cn";
     int duration_ = 3000;
@@ -64,6 +67,8 @@ private:
 
     TaskHandle_t wake_word_encode_task_ = nullptr;
     std::atomic<bool> encode_task_running_{false};
+    // Deinitialize 期间禁止再启动新的编码任务。
+    std::atomic<bool> deinitializing_{false};
     std::deque<std::vector<int16_t>> wake_word_pcm_;
     std::deque<std::vector<uint8_t>> wake_word_opus_;
     std::mutex wake_word_mutex_;

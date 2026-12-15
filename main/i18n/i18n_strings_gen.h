@@ -764,10 +764,25 @@ enum class Str : uint16_t {
     YIDU_PLAY_FAILED = 745,
     YIDU_PAUSE = 746,
     YIDU_RESUME = 747,
-    YIDU_STOP = 748
+    YIDU_STOP = 748,
+    ORAL_TITLE = 749,
+    ORAL_LISTENING = 750,
+    ORAL_THINKING = 751,
+    ORAL_ANSWERING = 752,
+    ORAL_WAITING_WAKE = 753,
+    ORAL_RECONNECTING = 754,
+    ORAL_ERROR_PREFIX = 755,
+    ORAL_SERVICE_ERROR = 756,
+    ORAL_NETWORK_NOT_READY = 757,
+    ORAL_WS_CREATE_FAILED = 758,
+    ORAL_WS_ERROR = 759,
+    ORAL_CONNECT_FAILED = 760,
+    ORAL_READY_TIMEOUT = 761,
+    ORAL_SWITCH_TIMEOUT = 762,
+    ORAL_START_FAILED = 763
 };
 
-constexpr size_t kStringCount = 749;
+constexpr size_t kStringCount = 764;
 
 struct LocaleInfo {
     Locale id;
@@ -1532,6 +1547,21 @@ inline constexpr const char* kMsgIds[kStringCount] = {
     "暂停",
     "继续",
     "停止",
+    "一丢口语",
+    "聆听中…",
+    "思考中…",
+    "回答中…",
+    "等待唤醒…",
+    "连接中断，正在重连…",
+    "错误：%s",
+    "服务错误",
+    "网络未就绪",
+    "创建 WebSocket 失败",
+    "WebSocket 错误：%d",
+    "连接口语服务失败：%d",
+    "等待口语服务就绪超时",
+    "口语会话切换超时",
+    "启动口语会话失败",
 };
 
 inline constexpr const char* kStringsZhCN[kStringCount] = {
@@ -2284,6 +2314,21 @@ inline constexpr const char* kStringsZhCN[kStringCount] = {
     "暂停",
     "继续",
     "停止",
+    "一丢口语",
+    "聆听中…",
+    "思考中…",
+    "回答中…",
+    "等待唤醒…",
+    "连接中断，正在重连…",
+    "错误：%s",
+    "服务错误",
+    "网络未就绪",
+    "创建 WebSocket 失败",
+    "WebSocket 错误：%d",
+    "连接口语服务失败：%d",
+    "等待口语服务就绪超时",
+    "口语会话切换超时",
+    "启动口语会话失败",
 };
 
 inline constexpr const char* kStringsEnUS[kStringCount] = {
@@ -3036,6 +3081,21 @@ inline constexpr const char* kStringsEnUS[kStringCount] = {
     "Pause",
     "Resume",
     "Stop",
+    "Yidu Oral English",
+    "Listening…",
+    "Thinking…",
+    "Answering…",
+    "Waiting for wake word…",
+    "Connection lost, reconnecting…",
+    "Error: %s",
+    "Service error",
+    "Network not ready",
+    "Failed to create WebSocket",
+    "WebSocket error: %d",
+    "Failed to connect to oral service: %d",
+    "Timed out waiting for oral service",
+    "Oral session switch timed out",
+    "Failed to start oral session",
 };
 
 inline constexpr const char* const* kLocaleTables[kLocaleCount] = {

@@ -28,6 +28,7 @@
 #include "home_screen/home_screen.h"
 #include "i18n.h"
 #include "podcast_player.h"
+#include "screen_util.h"
 
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
@@ -689,6 +690,9 @@ void BuildTaskList() {
                                     LV_PART_MAIN);
         lv_obj_align(action, LV_ALIGN_RIGHT_MID, 0, 0);
         screen_make_input_passive(action);
+
+        // 任务行是动态重建的，补上手势冒泡，右滑返回才能在行上起手。
+        screen_enable_gesture_bubble_recursive(row);
     }
 }
 

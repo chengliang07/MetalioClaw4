@@ -3758,6 +3758,81 @@
       "key": "YIDU_STOP",
       "zh-CN": "停止",
       "en-US": "Stop"
+    },
+    {
+      "key": "ORAL_TITLE",
+      "zh-CN": "一丢口语",
+      "en-US": "Yidu Oral English"
+    },
+    {
+      "key": "ORAL_LISTENING",
+      "zh-CN": "聆听中…",
+      "en-US": "Listening…"
+    },
+    {
+      "key": "ORAL_THINKING",
+      "zh-CN": "思考中…",
+      "en-US": "Thinking…"
+    },
+    {
+      "key": "ORAL_ANSWERING",
+      "zh-CN": "回答中…",
+      "en-US": "Answering…"
+    },
+    {
+      "key": "ORAL_WAITING_WAKE",
+      "zh-CN": "等待唤醒…",
+      "en-US": "Waiting for wake word…"
+    },
+    {
+      "key": "ORAL_RECONNECTING",
+      "zh-CN": "连接中断，正在重连…",
+      "en-US": "Connection lost, reconnecting…"
+    },
+    {
+      "key": "ORAL_ERROR_PREFIX",
+      "zh-CN": "错误：%s",
+      "en-US": "Error: %s"
+    },
+    {
+      "key": "ORAL_SERVICE_ERROR",
+      "zh-CN": "服务错误",
+      "en-US": "Service error"
+    },
+    {
+      "key": "ORAL_NETWORK_NOT_READY",
+      "zh-CN": "网络未就绪",
+      "en-US": "Network not ready"
+    },
+    {
+      "key": "ORAL_WS_CREATE_FAILED",
+      "zh-CN": "创建 WebSocket 失败",
+      "en-US": "Failed to create WebSocket"
+    },
+    {
+      "key": "ORAL_WS_ERROR",
+      "zh-CN": "WebSocket 错误：%d",
+      "en-US": "WebSocket error: %d"
+    },
+    {
+      "key": "ORAL_CONNECT_FAILED",
+      "zh-CN": "连接口语服务失败：%d",
+      "en-US": "Failed to connect to oral service: %d"
+    },
+    {
+      "key": "ORAL_READY_TIMEOUT",
+      "zh-CN": "等待口语服务就绪超时",
+      "en-US": "Timed out waiting for oral service"
+    },
+    {
+      "key": "ORAL_SWITCH_TIMEOUT",
+      "zh-CN": "口语会话切换超时",
+      "en-US": "Oral session switch timed out"
+    },
+    {
+      "key": "ORAL_START_FAILED",
+      "zh-CN": "启动口语会话失败",
+      "en-US": "Failed to start oral session"
     }
   ]
 }

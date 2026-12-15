@@ -40,9 +40,21 @@ MqttProtocol::MqttProtocol() {
     // Initialize reconnect timer
     esp_timer_create_args_t reconnect_timer_args = {
         .callback = [](void* arg) {
-            MqttProtocol* protocol = (MqttProtocol*)arg;
+            MqttProtocol* protocol = static_cast<MqttProtocol*>(arg);
+            auto state = protocol->callback_state_;
+            if (state->shutting_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            const uint32_t generation =
+                state->generation.load(std::memory_order_acquire);
             ESP_LOGI(TAG, "Reconnecting to MQTT server");
-            Application::GetInstance().Schedule([protocol]() {
+            Application::GetInstance().Schedule([protocol, state, generation]() {
+                // 主循环真正执行前再次校验：协议可能已被销毁/重建。
+                if (state->shutting_down.load(std::memory_order_acquire) ||
+                    state->generation.load(std::memory_order_acquire) != generation) {
+                    ESP_LOGI(TAG, "Skip stale MQTT reconnect request");
+                    return;
+                }
                 protocol->StartMqttClient(false);
             });
         },
@@ -53,16 +65,30 @@ MqttProtocol::MqttProtocol() {
 
 MqttProtocol::~MqttProtocol() {
     ESP_LOGI(TAG, "MqttProtocol deinit");
+    // 先置关闭标志，让已经排队的回调/重连任务在主循环里自行失效。
+    if (callback_state_) {
+        callback_state_->shutting_down.store(true, std::memory_order_release);
+    }
     if (reconnect_timer_ != nullptr) {
-        esp_timer_stop(reconnect_timer_);
+        // 等待正在执行的回调退出，避免删除后定时器回调再访问本对象。
+        esp_timer_stop_blocking(reconnect_timer_, portMAX_DELAY);
         esp_timer_delete(reconnect_timer_);
+        reconnect_timer_ = nullptr;
     }
 
-    udp_.reset();
+    // 先停 MQTT（esp_mqtt_client_stop 会等待其事件任务退出），再释放 UDP；
+    // 反过来会让 MQTT 回调在 UDP 已销毁后仍可能访问本对象状态。
     mqtt_.reset();
-    
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        udp_.reset();
+        session_id_.clear();
+        error_occurred_ = true;
+    }
+
     if (event_group_handle_ != nullptr) {
         vEventGroupDelete(event_group_handle_);
+        event_group_handle_ = nullptr;
     }
 }
 
@@ -71,6 +97,27 @@ bool MqttProtocol::Start() {
 }
 
 bool MqttProtocol::StartMqttClient(bool report_error) {
+    auto state = callback_state_;
+    if (state->shutting_down.load(std::memory_order_acquire)) {
+        ESP_LOGW(TAG, "MqttProtocol is shutting down, skip StartMqttClient");
+        return false;
+    }
+    if (reconnect_timer_ != nullptr) {
+        // 先停掉旧的重连定时器并等其回调退出，再让旧代回调失效。
+        esp_timer_stop_blocking(reconnect_timer_, portMAX_DELAY);
+    }
+    // 递增 generation：旧 MQTT/UDP 回调即使还在路上，也会被直接忽略。
+    const uint32_t generation =
+        state->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    // 重建前作废旧会话：清 UDP 与 session，并置通道无效。
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        udp_.reset();
+        session_id_.clear();
+        error_occurred_ = true;
+    }
+
     if (mqtt_ != nullptr) {
         ESP_LOGW(TAG, "Mqtt client already started");
         mqtt_.reset();
@@ -107,7 +154,19 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     }
     mqtt_->SetKeepAlive(keepalive_interval);
 
-    mqtt_->OnDisconnected([this]() {
+    mqtt_->OnDisconnected([this, state, generation]() {
+        if (state->shutting_down.load(std::memory_order_acquire) ||
+            state->generation.load(std::memory_order_acquire) != generation) {
+            return;
+        }
+        // 断线即作废旧会话：清 UDP/session 并置通道无效，
+        // 避免旧会话的 UDP 继续收发或 IsAudioChannelOpened() 仍为真。
+        {
+            std::lock_guard<std::mutex> lock(channel_mutex_);
+            udp_.reset();
+            session_id_.clear();
+            error_occurred_ = true;
+        }
         if (on_disconnected_ != nullptr) {
             on_disconnected_();
         }
@@ -115,14 +174,22 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         esp_timer_start_once(reconnect_timer_, MQTT_RECONNECT_INTERVAL_MS * 1000);
     });
 
-    mqtt_->OnConnected([this]() {
+    mqtt_->OnConnected([this, state, generation]() {
+        if (state->shutting_down.load(std::memory_order_acquire) ||
+            state->generation.load(std::memory_order_acquire) != generation) {
+            return;
+        }
         if (on_connected_ != nullptr) {
             on_connected_();
         }
         esp_timer_stop(reconnect_timer_);
     });
 
-    mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
+    mqtt_->OnMessage([this, state, generation](const std::string& topic, const std::string& payload) {
+        if (state->shutting_down.load(std::memory_order_acquire) ||
+            state->generation.load(std::memory_order_acquire) != generation) {
+            return;
+        }
         cJSON* root = cJSON_ParseWithLength(payload.data(), payload.size());
         if (root == nullptr) {
             ESP_LOGE(TAG, "Failed to parse json message %s", payload.c_str());
@@ -144,8 +211,17 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
                 cJSON_IsString(session_id) ? session_id->valuestring : nullptr;
             ESP_LOGI(TAG, "Received goodbye message, session_id: %s",
                      session_id_str != nullptr ? session_id_str : "null");
-            if (session_id_str == nullptr || session_id_ == session_id_str) {
-                Application::GetInstance().Schedule([this]() {
+            bool session_matches = (session_id_str == nullptr);
+            if (!session_matches) {
+                std::lock_guard<std::mutex> lock(channel_mutex_);
+                session_matches = (session_id_ == session_id_str);
+            }
+            if (session_matches) {
+                Application::GetInstance().Schedule([this, state, generation]() {
+                    if (state->shutting_down.load(std::memory_order_acquire) ||
+                        state->generation.load(std::memory_order_acquire) != generation) {
+                        return;
+                    }
                     CloseAudioChannel();
                 });
             }
@@ -250,13 +326,16 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 }
 
 void MqttProtocol::CloseAudioChannel() {
+    std::string session_id;
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
+        session_id = session_id_;
         udp_.reset();
+        session_id_.clear();
     }
 
     std::string message = "{";
-    message += "\"session_id\":\"" + session_id_ + "\",";
+    message += "\"session_id\":\"" + session_id + "\",";
     message += "\"type\":\"goodbye\"";
     message += "}";
     if (mqtt_ != nullptr && mqtt_->IsConnected()) {
@@ -279,8 +358,15 @@ bool MqttProtocol::OpenAudioChannel() {
         }
     }
 
-    error_occurred_ = false;
-    session_id_ = "";
+    auto state = callback_state_;
+    const uint32_t generation = state->generation.load(std::memory_order_acquire);
+    {
+        // 开新会话前丢弃残留的旧 UDP 通道与 session。
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        udp_.reset();
+        session_id_.clear();
+        error_occurred_ = false;
+    }
     xEventGroupClearBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
 
     auto message = GetHelloMessage();
@@ -297,6 +383,14 @@ bool MqttProtocol::OpenAudioChannel() {
     }
 
     std::lock_guard<std::mutex> lock(channel_mutex_);
+    if (state->shutting_down.load(std::memory_order_acquire) ||
+        state->generation.load(std::memory_order_acquire) != generation ||
+        error_occurred_ || mqtt_ == nullptr || !mqtt_->IsConnected()) {
+        // 等待 hello 期间断线/重建：不要带着旧会话创建 UDP 通道。
+        ESP_LOGE(TAG, "MQTT disconnected before audio channel could be opened");
+        error_occurred_ = true;
+        return false;
+    }
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         ESP_LOGE(TAG, "Network is not ready, cannot create udp channel");
@@ -307,7 +401,11 @@ bool MqttProtocol::OpenAudioChannel() {
         ESP_LOGE(TAG, "Failed to create udp channel");
         return false;
     }
-    udp_->OnMessage([this](const std::string& data) {
+    udp_->OnMessage([this, state, generation](const std::string& data) {
+        if (state->shutting_down.load(std::memory_order_acquire) ||
+            state->generation.load(std::memory_order_acquire) != generation) {
+            return;
+        }
         /*
          * UDP Encrypted OPUS Packet Format:
          * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
@@ -393,21 +491,23 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
     }
 
     auto session_id = cJSON_GetObjectItem(root, "session_id");
+    std::string hello_session_id;
     if (cJSON_IsString(session_id)) {
-        session_id_ = session_id->valuestring;
-        ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
+        hello_session_id = session_id->valuestring;
     }
 
     // Get sample rate from hello message
+    int hello_sample_rate = server_sample_rate_;
+    int hello_frame_duration = server_frame_duration_;
     auto audio_params = cJSON_GetObjectItem(root, "audio_params");
     if (cJSON_IsObject(audio_params)) {
         auto sample_rate = cJSON_GetObjectItem(audio_params, "sample_rate");
         if (cJSON_IsNumber(sample_rate)) {
-            server_sample_rate_ = sample_rate->valueint;
+            hello_sample_rate = sample_rate->valueint;
         }
         auto frame_duration = cJSON_GetObjectItem(audio_params, "frame_duration");
         if (cJSON_IsNumber(frame_duration)) {
-            server_frame_duration_ = frame_duration->valueint;
+            hello_frame_duration = frame_duration->valueint;
         }
     }
 
@@ -460,18 +560,28 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
         return;
     }
 
-    // 全部校验通过后才落状态，避免半初始化。
-    mbedtls_aes_init(&aes_ctx_);
-    if (mbedtls_aes_setkey_enc(
-            &aes_ctx_, reinterpret_cast<const unsigned char*>(key_bytes.data()), 128) != 0) {
-        ESP_LOGE(TAG, "UDP hello: failed to set AES key");
-        return;
+    // 全部校验通过后才落状态，避免半初始化；与 SendAudio/UDP 回调共用 channel_mutex_。
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        mbedtls_aes_init(&aes_ctx_);
+        if (mbedtls_aes_setkey_enc(
+                &aes_ctx_, reinterpret_cast<const unsigned char*>(key_bytes.data()), 128) != 0) {
+            ESP_LOGE(TAG, "UDP hello: failed to set AES key");
+            return;
+        }
+        if (!hello_session_id.empty()) {
+            session_id_ = std::move(hello_session_id);
+            ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
+        }
+        server_sample_rate_ = hello_sample_rate;
+        server_frame_duration_ = hello_frame_duration;
+        udp_server_ = std::move(udp_server);
+        udp_port_ = static_cast<int>(port_value);
+        aes_nonce_ = std::move(nonce_bytes);
+        local_sequence_ = 0;
+        remote_sequence_ = 0;
+        error_occurred_ = false;
     }
-    udp_server_ = std::move(udp_server);
-    udp_port_ = static_cast<int>(port_value);
-    aes_nonce_ = std::move(nonce_bytes);
-    local_sequence_ = 0;
-    remote_sequence_ = 0;
     xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
 }
 
@@ -508,5 +618,8 @@ std::string MqttProtocol::DecodeHexString(const std::string& hex_string) {
 }
 
 bool MqttProtocol::IsAudioChannelOpened() const {
-    return udp_ != nullptr && !error_occurred_ && !IsTimeout();
+    std::lock_guard<std::mutex> lock(channel_mutex_);
+    // MQTT 已断开时，即使 UDP 对象尚未回收也不能算“通道已打开”。
+    return udp_ != nullptr && mqtt_ != nullptr && mqtt_->IsConnected() &&
+           !error_occurred_ && !IsTimeout();
 }

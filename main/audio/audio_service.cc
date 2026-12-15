@@ -25,6 +25,12 @@ extern std::atomic<Application*> g_barge_in_app;
 
 #define TAG "AudioService"
 
+namespace {
+// 旧调用方直接 ReadAudioData 时使用的自动短租约窗口：帧长 60~100ms，
+// 300ms 足够覆盖连续读麦，又能在停止读麦后较快把麦克风还给输入任务。
+constexpr int64_t kDirectMicIdleUs = 300 * 1000;
+}  // namespace
+
 
 AudioService::AudioService() {
     event_group_ = xEventGroupCreate();
@@ -179,6 +185,25 @@ void AudioService::Stop() {
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+    if (codec_ == nullptr || samples <= 0) {
+        return false;
+    }
+    const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    const bool from_input_task =
+        me == input_task_handle_active_.load(std::memory_order_acquire);
+    if (!from_input_task) {
+        // 兼容未调用 AcquireMicrophone 的既有录音页面：登记自动短租约，
+        // AudioInputTask 看到近期有直接读麦就让出，不再和录音任务抢同一路 I2S。
+        last_direct_read_us_.store(esp_timer_get_time(), std::memory_order_release);
+    }
+    // 串行化所有 I2S 读取：即使上层漏了租约/停输入，也不会两个任务同时读 codec。
+    std::lock_guard<std::mutex> read_lock(codec_read_mutex_);
+    if (from_input_task && DirectMicActive()) {
+        // 直接录音任务正在占用麦克风：输入任务本轮让出（返回 false 后上层会短暂
+        // 延时重试），避免把录音数据分走。
+        return false;
+    }
+
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -247,15 +272,110 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     return true;
 }
 
+bool AudioService::DirectMicActive() const {
+    if (input_paused_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const int64_t last = last_direct_read_us_.load(std::memory_order_acquire);
+    if (last == 0) {
+        return false;
+    }
+    return (esp_timer_get_time() - last) < kDirectMicIdleUs;
+}
+
+bool AudioService::AcquireMicrophone(const char* owner, int timeout_ms) {
+    const int64_t deadline = esp_timer_get_time() +
+        static_cast<int64_t>(timeout_ms > 0 ? timeout_ms : 0) * 1000;
+    const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    std::unique_lock<std::mutex> lock(mic_mutex_);
+    while (mic_owner_ != nullptr && mic_owner_ != me) {
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGW(TAG, "AcquireMicrophone(%s) timeout, held by %s",
+                     owner != nullptr ? owner : "?",
+                     mic_owner_name_.c_str());
+            return false;
+        }
+        mic_cv_.wait_for(lock, std::chrono::milliseconds(10));
+    }
+    mic_owner_ = me;
+    mic_owner_name_ = owner != nullptr ? owner : "direct";
+    // 先挂起 AudioInputTask，再等它离开当前这次 ReadAudioData。
+    input_paused_.store(true, std::memory_order_release);
+    lock.unlock();
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> read_lock(codec_read_mutex_, std::try_to_lock);
+            if (read_lock.owns_lock()) {
+                // 当前没有读麦在进行；AudioInputTask 之后进入 ReadAudioData 时
+                // 会看到 DirectMicActive() 并直接让出。
+                break;
+            }
+        }
+        if (esp_timer_get_time() >= deadline) {
+            std::lock_guard<std::mutex> lk(mic_mutex_);
+            ESP_LOGW(TAG, "AcquireMicrophone(%s): audio input did not yield in time",
+                     mic_owner_name_.c_str());
+            if (mic_owner_ == me) {
+                mic_owner_ = nullptr;
+                mic_owner_name_.clear();
+                input_paused_.store(false, std::memory_order_release);
+            }
+            mic_cv_.notify_all();
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return true;
+}
+
+void AudioService::ReleaseMicrophone(bool force) {
+    const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> lock(mic_mutex_);
+        if (mic_owner_ == me || force || mic_owner_ == nullptr) {
+            if (mic_owner_ != nullptr && mic_owner_ != me) {
+                ESP_LOGW(TAG, "ReleaseMicrophone(force): releasing %s",
+                         mic_owner_name_.c_str());
+            }
+            mic_owner_ = nullptr;
+            mic_owner_name_.clear();
+            input_paused_.store(false, std::memory_order_release);
+            released = true;
+        } else {
+            ESP_LOGW(TAG, "ReleaseMicrophone ignored: held by %s",
+                     mic_owner_name_.c_str());
+        }
+    }
+    if (released) {
+        mic_cv_.notify_all();
+    }
+}
+
 void AudioService::AudioInputTask() {
     xEventGroupSetBits(event_group_, AS_EVENT_INPUT_TASK_RUNNING);
+    // 记录输入任务身份：ReadAudioData 据此区分“输入任务”和“直接录音调用方”。
+    input_task_handle_active_.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
     while (true) {
+        if (service_stopped_) {
+            break;
+        }
+        // 有直接录音任务在占用麦克风时，输入任务不读 I2S，避免两任务分走同一路数据。
+        if (DirectMicActive()) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
         EventBits_t bits = xEventGroupWaitBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
             AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING,
             pdFALSE, pdFALSE, portMAX_DELAY);
 
         if (service_stopped_) {
             break;
+        }
+        if (DirectMicActive()) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
         if (audio_input_need_warmup_) {
             audio_input_need_warmup_ = false;
@@ -330,11 +450,14 @@ void AudioService::AudioInputTask() {
     }
 
     xEventGroupClearBits(event_group_, AS_EVENT_INPUT_TASK_RUNNING);
+    input_task_handle_active_.store(nullptr, std::memory_order_release);
     ESP_LOGW(TAG, "Audio input task stopped");
 }
 
 void AudioService::AudioOutputTask() {
     xEventGroupSetBits(event_group_, AS_EVENT_OUTPUT_TASK_RUNNING);
+    // PlayPcm 整段流按 60ms 分块写 codec，复用同一块 chunk 缓冲。
+    std::vector<int16_t> pcm_chunk;
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
         audio_queue_cv_.wait(lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_; });
@@ -351,6 +474,46 @@ void AudioService::AudioOutputTask() {
             esp_timer_stop(audio_power_timer_);
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
+        }
+        // PlayPcm 整段流：一个任务持有一整段 PCM（最长约 60s / 1.9MB PSRAM），
+        // 这里按 60ms 分块写 codec，既有实时节流（codec 写阻塞），又不再生成
+        // 约 1000 个队列任务。新 PlayPcm / ClearPlaybackQueue 会递增 generation，
+        // 旧段在下一块（≤60ms）自行停止。
+        if (task->type == kAudioTaskTypePlayPcmStream) {
+            const uint32_t stream_gen = task->stream_generation;
+            const int out_rate = codec_->output_sample_rate();
+            const size_t chunk_samples =
+                out_rate > 0 ? static_cast<size_t>(out_rate) * 60 / 1000 : 0;
+            if (chunk_samples == 0 ||
+                stream_gen != pcm_stream_generation_.load(std::memory_order_acquire)) {
+                continue;
+            }
+            pcm_stream_active_.store(true, std::memory_order_release);
+            pcm_chunk.reserve(chunk_samples);
+            for (size_t off = 0; off < task->pcm.size(); off += chunk_samples) {
+                if (service_stopped_ ||
+                    stream_gen != pcm_stream_generation_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const size_t count = std::min(chunk_samples, task->pcm.size() - off);
+                pcm_chunk.assign(task->pcm.begin() + static_cast<long>(off),
+                                 task->pcm.begin() + static_cast<long>(off + count));
+                codec_->OutputData(pcm_chunk);
+                // 自供 AEC 参考：PlayPcm 的录音回放同样要进参考环，避免 AEC 把它当人声。
+                if (self_aec_ref_ && !aec_ref_ring_.empty()) {
+                    constexpr uint32_t kRing = 32000;
+                    uint32_t w = aec_ref_write_.load(std::memory_order_relaxed);
+                    for (int16_t sample : pcm_chunk) {
+                        aec_ref_ring_[w % kRing] = sample;
+                        ++w;
+                    }
+                    aec_ref_write_.store(w, std::memory_order_release);
+                }
+                last_output_time_ = std::chrono::steady_clock::now();
+                debug_statistics_.playback_count++;
+            }
+            pcm_stream_active_.store(false, std::memory_order_release);
+            continue;
         }
         if (task->generation != 0 &&
             task->generation != playback_generation_.load(std::memory_order_relaxed)) {
@@ -600,6 +763,9 @@ void AudioService::ClearPlaybackQueue() {
 }
 
 bool AudioService::IsPlaybackPending() {
+    if (pcm_stream_active_.load(std::memory_order_acquire)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return !audio_decode_queue_.empty() || !audio_playback_queue_.empty();
 }
@@ -756,6 +922,7 @@ void AudioService::EnableVoiceProcessing(bool enable, bool reset_decoder) {
         voice_detected_ = false;
         voice_active_until_us_ = 0;
         if (!audio_processor_initialized_) {
+            xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
             if (!audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_)) {
                 // 初始化失败时不置 initialized，保持"未运行"，避免上层把空实例当可用。
                 ESP_LOGE(TAG, "Failed to initialize audio processor, skip enabling voice processing");
@@ -773,10 +940,11 @@ void AudioService::EnableVoiceProcessing(bool enable, bool reset_decoder) {
         audio_input_need_warmup_ = true;
         audio_processor_->Start();
         if (!audio_processor_->IsRunning()) {
-            // 例如 Deinitialize 超时后旧实例被销毁、Start 发现 AFE 为空直接返回：
-            // 不置 initialized，下一次 Enable 时会重新走 Initialize 重建。
+            // 例如上次释放尚未确认、Start 发现 AFE 不可用直接返回：不置 initialized，
+            // 下一次 Enable 会重新走 Initialize 的握手/重建重试路径。
             ESP_LOGE(TAG, "Audio processor failed to start, will re-init next time");
             audio_processor_initialized_ = false;
+            xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
             return;
         }
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
@@ -792,7 +960,14 @@ void AudioService::ReleaseVoiceProcessor() {
     }
     ESP_LOGI(TAG, "Releasing voice processor (free AEC buffers)");
     audio_processor_->Stop();
-    audio_processor_->Deinitialize();
+    // Deinitialize 返回 false 表示与 fetch 任务的释放握手超时、旧 AFE 可能仍在销毁。
+    // 无论结果都不把 initialized 置为 true：失败时下一次 Enable 会走 Initialize，
+    // 先等释放握手确认完成再重建（Initialize 里失败返回 false，不会把“正在销毁”
+    // 的实例当可用，可继续重试）。
+    const bool released = audio_processor_->Deinitialize();
+    if (!released) {
+        ESP_LOGW(TAG, "Voice processor release not confirmed; retry via Initialize handshake");
+    }
     audio_processor_initialized_ = false;
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 }
@@ -840,6 +1015,10 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
 }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    // codec_ 在 Initialize 之前为 null（如极早期提示音），不能直接解引用。
+    if (codec_ == nullptr || ogg.empty()) {
+        return;
+    }
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -948,40 +1127,71 @@ void AudioService::PlayPcm(const int16_t* data, size_t samples,
     if (out_rate <= 0) {
         return;
     }
-    std::vector<int16_t> pcm;
+
+    // 整段只建一个播放任务（一个队列槽，最长约 1.9MB PSRAM），由输出任务按 60ms
+    // 分块写 codec。原来按 60ms 拆成约 1000 个小任务直接塞队列，既绕过
+    // MAX_PLAYBACK_TASKS_IN_QUEUE，又把 PSRAM 和队列打满。
+    auto task = std::make_unique<AudioTask>();
+    task->type = kAudioTaskTypePlayPcmStream;
+    task->timestamp = 0;
+    task->generation = 0;
+
     if (sample_rate != out_rate) {
         OpusResampler resampler;
         resampler.Configure(sample_rate, out_rate);
         const int out_samples =
             resampler.GetOutputSamples(static_cast<int>(samples));
-        pcm.resize(static_cast<size_t>(out_samples));
-        resampler.Process(data, static_cast<int>(samples), pcm.data());
+        if (out_samples <= 0) {
+            return;
+        }
+        task->pcm.resize(static_cast<size_t>(out_samples));
+        resampler.Process(data, static_cast<int>(samples), task->pcm.data());
         ESP_LOGI(TAG, "PlayPcm resample %d->%d, %u -> %d samples", sample_rate,
                  out_rate, static_cast<unsigned>(samples), out_samples);
     } else {
-        pcm.assign(data, data + samples);
+        task->pcm.assign(data, data + samples);
     }
 
-    // 按 60ms 分帧塞进播放队列，复用现有输出线程。
-    const size_t frame = static_cast<size_t>(out_rate) * 60 / 1000;
-    if (frame == 0) {
-        return;
-    }
-    for (size_t off = 0; off < pcm.size(); off += frame) {
-        const size_t count = std::min(frame, pcm.size() - off);
-        auto task = std::make_unique<AudioTask>();
-        task->type = kAudioTaskTypeDecodeToPlaybackQueue;
-        task->timestamp = 0;
-        task->generation = 0;
-        task->pcm.assign(pcm.begin() + static_cast<long>(off),
-                         pcm.begin() + static_cast<long>(off + count));
+    {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        bool has_queued_stream = false;
+        for (const auto& queued : audio_playback_queue_) {
+            if (queued->type == kAudioTaskTypePlayPcmStream) {
+                has_queued_stream = true;
+                break;
+            }
+        }
+        // 队列满且没有可替换的旧 PlayPcm 段：丢弃本次请求，且不动 generation
+        // （避免把正在播放的旧段也一起停掉）。不阻塞 LVGL 线程。
+        if (!has_queued_stream &&
+            audio_playback_queue_.size() >= MAX_PLAYBACK_TASKS_IN_QUEUE) {
+            ESP_LOGW(TAG, "PlayPcm dropped: playback queue full (%u)",
+                     static_cast<unsigned>(audio_playback_queue_.size()));
+            return;
+        }
+        const uint32_t gen =
+            pcm_stream_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        task->stream_generation = gen;
+        // 新请求作废旧段：移除尚未播放的旧 PlayPcm 段（立即释放大块 PSRAM）；
+        // 正在播放的旧段由输出任务在下一帧（≤60ms）检测 generation 变化后自行停止。
+        for (auto it = audio_playback_queue_.begin();
+             it != audio_playback_queue_.end();) {
+            if ((*it)->type == kAudioTaskTypePlayPcmStream &&
+                (*it)->stream_generation != gen) {
+                it = audio_playback_queue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         audio_playback_queue_.push_back(std::move(task));
     }
     audio_queue_cv_.notify_all();
 }
 
 bool AudioService::IsIdle() {
+    if (pcm_stream_active_.load(std::memory_order_acquire)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
 }
@@ -997,6 +1207,8 @@ void AudioService::ResetDecoder() {
         }
     }
     playback_generation_.fetch_add(1, std::memory_order_relaxed);
+    // 同时作废正在播放/排队的 PlayPcm 整段流（ClearPlaybackQueue/打断时一并停止）。
+    pcm_stream_generation_.fetch_add(1, std::memory_order_acq_rel);
     timestamp_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();

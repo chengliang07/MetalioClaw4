@@ -1,55 +1,38 @@
 #include "pet_client.h"
-#include "utils/api_gate.h"
+#include "utils/device_api_client.h"
 
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 
-#include "board.h"
 #include "cJSON.h"
 #include "esp_log.h"
-#include "http.h"
-#include "settings.h"
-#include "system_info.h"
 
 namespace {
 
 constexpr const char* TAG = "PetClient";
-constexpr const char* kSettingsNs = "podcast";
-constexpr const char* kKeyDeviceToken = "device_token";
-constexpr const char* kApiBase = "https://www.yi-edu.com";
 constexpr int kHttpTimeoutMs = 8000;
+constexpr size_t kMaxResponseBytes = 512 * 1024;
 
 std::mutex s_http_mutex;
 
-const char* JsonString(const cJSON* object, const char* key) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-int JsonInt(const cJSON* object, const char* key, int fallback = 0) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    return cJSON_IsNumber(item) ? item->valueint : fallback;
-}
-
-bool JsonBool(const cJSON* object, const char* key, bool fallback = false) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    if (cJSON_IsBool(item)) {
-        return cJSON_IsTrue(item);
-    }
-    return fallback;
-}
-
-bool LoadDeviceToken(std::string& token, std::string& error) {
-    Settings settings(kSettingsNs, false);
-    token = settings.GetString(kKeyDeviceToken, CONFIG_PODCAST_DEVICE_TOKEN);
-    if (token.empty()) {
-        error = "设备未绑定\n请联系管理员配置";
-        return false;
-    }
-    return true;
-}
+// 业务码 → 中文（后端未带中文 error 时兜底；后端中文 error 优先）。
+// code 本身仍通过 ApiResponse.code 返回给宠物页做本地化。
+const device_api::CodeText kErrorCodes[] = {
+    {"E_EGG_NOT_HATCHED", "宠物还在蛋里，请先孵化"},
+    {"E_NOT_ENOUGH_FOOD_FOR_HATCH", "粮食不足，无法孵化"},
+    {"E_ALREADY_HATCHED", "宠物已经孵化"},
+    {"E_NO_FOOD", "粮食不足"},
+    {"E_NOT_HUNGRY", "宠物还不饿"},
+    {"E_PET_SAVE_FAILED", "保存宠物状态失败"},
+};
+const device_api::ErrorPolicy kErrorPolicy = {
+    kErrorCodes,
+    sizeof(kErrorCodes) / sizeof(kErrorCodes[0]),
+    "宠物服务还没开通，稍后再试",
+    nullptr,
+};
 
 bool ParsePet(const cJSON* root, PetState& state) {
     const cJSON* pet = cJSON_GetObjectItem(root, "pet");
@@ -57,23 +40,26 @@ bool ParsePet(const cJSON* root, PetState& state) {
         return false;
     }
 
-    state.name = JsonString(pet, "name");
-    state.food_balance = JsonInt(pet, "food_balance");
-    state.max_food = JsonInt(pet, "max_food", 99);
-    state.satiety = JsonInt(pet, "satiety", 70);
-    state.mood = JsonString(pet, "mood");
-    state.level = JsonInt(pet, "level", 1);
-    state.xp = JsonInt(pet, "xp");
-    state.next_level_xp = JsonInt(pet, "next_level_xp");
-    state.xp_to_next = JsonInt(pet, "xp_to_next");
-    state.stage = JsonString(pet, "stage");
-    state.hatched = JsonBool(pet, "hatched");
-    state.dormant = JsonBool(pet, "dormant");
-    state.hatch_food_required = JsonInt(pet, "hatch_food_required", 3);
-    state.today_earned = JsonInt(pet, "today_earned");
-    state.daily_cap = JsonInt(pet, "daily_cap", 20);
-    state.reward_remembered = JsonInt(pet, "reward_remembered", 2);
-    state.reward_forgotten = JsonInt(pet, "reward_forgotten", 1);
+    state.name = device_api::JsonString(pet, "name");
+    state.food_balance = device_api::JsonInt(pet, "food_balance");
+    state.max_food = device_api::JsonInt(pet, "max_food", nullptr, 99);
+    state.satiety = device_api::JsonInt(pet, "satiety", nullptr, 70);
+    state.mood = device_api::JsonString(pet, "mood");
+    state.level = device_api::JsonInt(pet, "level", nullptr, 1);
+    state.xp = device_api::JsonInt(pet, "xp");
+    state.next_level_xp = device_api::JsonInt(pet, "next_level_xp");
+    state.xp_to_next = device_api::JsonInt(pet, "xp_to_next");
+    state.stage = device_api::JsonString(pet, "stage");
+    state.hatched = device_api::JsonBool(pet, "hatched");
+    state.dormant = device_api::JsonBool(pet, "dormant");
+    state.hatch_food_required =
+        device_api::JsonInt(pet, "hatch_food_required", nullptr, 3);
+    state.today_earned = device_api::JsonInt(pet, "today_earned");
+    state.daily_cap = device_api::JsonInt(pet, "daily_cap", nullptr, 20);
+    state.reward_remembered =
+        device_api::JsonInt(pet, "reward_remembered", nullptr, 2);
+    state.reward_forgotten =
+        device_api::JsonInt(pet, "reward_forgotten", nullptr, 1);
     if (state.stage.empty()) {
         state.stage = state.hatched ? "chick" : "egg";
     }
@@ -84,72 +70,29 @@ bool HttpRequest(const char* method, const std::string& path,
                  const std::string& token, std::string content,
                  std::string& body, int& status, std::string& error,
                  std::string& code) {
-    std::lock_guard<std::mutex> lock(s_http_mutex);
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        error = "网络未连接";
-        return false;
+    device_api::ApiRequest request;
+    request.method = method;
+    request.url = std::string(device_api::kDefaultApiBase) + path;
+    request.token = token;
+    request.content = std::move(content);
+    if (!request.content.empty()) {
+        request.content_type = "application/json";
     }
+    request.timeout_ms = kHttpTimeoutMs;
+    request.max_body_bytes = kMaxResponseBytes;
+    request.mutex = &s_http_mutex;
     // 同一时刻只允许一条 TLS：播客/英语/宠物共享这把闸。
-    std::lock_guard<std::mutex> api_gate_lock(api_gate::Mutex());
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        error = "创建网络请求失败";
-        return false;
-    }
+    request.gate = device_api::ApiRequest::Gate::kBlocking;
+    request.service = "宠物";
+    request.policy = &kErrorPolicy;
 
-    const std::string url = std::string(kApiBase) + path;
-    http->SetTimeout(kHttpTimeoutMs);
-    http->SetHeader("Accept", "application/json");
-    // Cloudflare 会直接 403 掉不带 User-Agent 的请求（固件里表现为“设备未授权”）。
-    http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
-    http->SetHeader("Connection", "close");
-    http->SetHeader("Authorization", "Bearer " + token);
-    if (!content.empty()) {
-        http->SetHeader("Content-Type", "application/json");
-        http->SetContent(std::move(content));
-    }
-    if (!http->Open(method, url)) {
-        error = "连接宠物服务失败";
-        return false;
-    }
-
-    status = http->GetStatusCode();
-    // ReadAll() 对超过 8KB 的 chunked 响应会死锁（项目内已知问题，英语/播客已改），
-    // 宠物接口一旦返回历史记录就会卡满超时，这里同样改为流式读取。
-    body.clear();
-    char chunk[2048];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取宠物服务响应失败";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 512 * 1024) {
-            break;
-        }
-    }
-    http->Close();
-
-    if (status >= 200 && status < 300) {
-        return true;
-    }
-
-    cJSON* root = cJSON_Parse(body.c_str());
-    if (root != nullptr) {
-        code = JsonString(root, "code");
-        error = JsonString(root, "error");
-        cJSON_Delete(root);
-    }
-    if (error.empty()) {
-        error = "宠物服务返回 HTTP " + std::to_string(status);
-    }
-    return false;
+    device_api::ApiResponse response;
+    const bool ok = device_api::Call(request, response);
+    status = response.status;
+    body = std::move(response.body);
+    error = std::move(response.error);
+    code = std::move(response.code);
+    return ok;
 }
 
 std::string EmptyJsonObject() {
@@ -167,7 +110,7 @@ bool RequestPet(const char* method, const std::string& path,
     code.clear();
 
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
 

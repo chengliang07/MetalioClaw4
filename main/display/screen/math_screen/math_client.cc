@@ -6,161 +6,58 @@
 #include <mutex>
 #include <string>
 
-#include "utils/api_gate.h"
-#include "board.h"
+#include "utils/device_api_client.h"
 #include "cJSON.h"
 #include "esp_log.h"
-#include "http.h"
 #include "settings.h"
-#include "system_info.h"
 
 namespace {
 
 constexpr const char* TAG = "MathClient";
-constexpr const char* kSettingsNs = "podcast";
-constexpr const char* kKeyDeviceToken = "device_token";
-constexpr const char* kApiBase = "https://www.yi-edu.com";
 constexpr int kHttpTimeoutMs = 5000;
 constexpr int kUploadTimeoutMs = 60000;
+constexpr size_t kMaxResponseBytes = 256 * 1024;
 
 std::mutex s_http_mutex;
 std::string s_last_debug;
 
-std::string FriendlyError(const char* code, int status) {
-    const std::string value = code != nullptr ? code : "";
-    if (value == "invalid_audio") {
-        return "录音格式不支持，再讲一次";
-    }
-    if (value == "device_unauthorized") {
-        return "设备未授权，请联系老师";
-    }
-    if (value == "task_not_found") {
-        return "这道题已经不存在，刷新看看";
-    }
-    if (value == "max_attempts_reached") {
-        return "这道题已经讲满 3 次";
-    }
-    if (!value.empty()) {
-        return value;
-    }
-    if (status == 401) {
-        return "设备未授权，请联系老师";
-    }
-    if (status == 404) {
-        // 只有明确返回 task_not_found 才算"题目没了"，否则是整个接口没部署。
-        return "数学服务还没开通，稍后再试";
-    }
-    if (status == 409) {
-        return "这道题已经讲满 3 次";
-    }
-    return "数学服务返回 HTTP " + std::to_string(status);
-}
-
-const char* JsonString(const cJSON* object, const char* key) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-int JsonInt(const cJSON* object, const char* key, int fallback = 0) {
-    const cJSON* item = cJSON_GetObjectItem(object, key);
-    return cJSON_IsNumber(item) ? item->valueint : fallback;
-}
-
-bool LoadDeviceToken(std::string& token, std::string& error) {
-    Settings settings(kSettingsNs, false);
-    token = settings.GetString(kKeyDeviceToken, CONFIG_PODCAST_DEVICE_TOKEN);
-    if (token.empty()) {
-        error = "设备未绑定\n请联系管理员配置";
-        return false;
-    }
-    return true;
-}
-
-std::string UrlEncode(const std::string& raw) {
-    static const char* kHex = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(raw.size() * 3);
-    for (unsigned char ch : raw) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' ||
-            ch == '~') {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[ch >> 4]);
-            out.push_back(kHex[ch & 0x0F]);
-        }
-    }
-    return out;
-}
+// 业务码 → 中文（后端未带中文 error 时兜底；后端中文 error 优先）。
+const device_api::CodeText kErrorCodes[] = {
+    {"invalid_audio", "录音格式不支持，再讲一次"},
+    {"device_unauthorized", "设备未授权，请联系老师"},
+    {"task_not_found", "这道题已经不存在，刷新看看"},
+    {"max_attempts_reached", "这道题已经讲满 3 次"},
+};
+const device_api::ErrorPolicy kErrorPolicy = {
+    kErrorCodes,
+    sizeof(kErrorCodes) / sizeof(kErrorCodes[0]),
+    "数学服务还没开通，稍后再试",
+    "这道题已经讲满 3 次",
+};
 
 bool HttpRequest(const char* method, const std::string& path,
                  const std::string& token, const char* content_type,
                  std::string content, std::string& body, int& status,
                  std::string& error, int timeout_ms = kHttpTimeoutMs) {
-    std::lock_guard<std::mutex> lock(s_http_mutex);
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        error = "网络未连接";
-        return false;
-    }
-    std::lock_guard<std::mutex> gate(api_gate::Mutex());
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        error = "创建网络请求失败";
-        return false;
-    }
+    device_api::ApiRequest request;
+    request.method = method;
+    request.url = std::string(device_api::kDefaultApiBase) + path;
+    request.token = token;
+    request.content = std::move(content);
+    request.content_type = content_type;
+    request.timeout_ms = timeout_ms;
+    request.max_body_bytes = kMaxResponseBytes;
+    request.mutex = &s_http_mutex;
+    request.gate = device_api::ApiRequest::Gate::kBlocking;
+    request.service = "数学";
+    request.policy = &kErrorPolicy;
 
-    const std::string url = std::string(kApiBase) + path;
-    http->SetTimeout(timeout_ms);
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
-    http->SetHeader("Connection", "close");
-    http->SetHeader("Authorization", "Bearer " + token);
-    if (content_type != nullptr) {
-        http->SetHeader("Content-Type", content_type);
-    }
-    if (!content.empty()) {
-        http->SetContent(std::move(content));
-    }
-    if (!http->Open(method, url)) {
-        error = "连接数学服务失败";
-        return false;
-    }
-
-    status = http->GetStatusCode();
-    body.clear();
-    char chunk[2048];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取数学服务响应失败";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 256 * 1024) {
-            break;
-        }
-    }
-    http->Close();
-
-    if (status >= 200 && status < 300) {
-        return true;
-    }
-    cJSON* root = cJSON_Parse(body.c_str());
-    const char* detail = nullptr;
-    if (root != nullptr) {
-        detail = JsonString(root, "error");
-    }
-    error = FriendlyError(detail, status);
-    if (root != nullptr) {
-        cJSON_Delete(root);
-    }
-    return false;
+    device_api::ApiResponse response;
+    const bool ok = device_api::Call(request, response);
+    status = response.status;
+    body = std::move(response.body);
+    error = std::move(response.error);
+    return ok;
 }
 
 std::string SanitizeMathText(const std::string& in);
@@ -170,19 +67,20 @@ void ParseTask(const cJSON* item, std::vector<MathTask>& out) {
         return;
     }
     MathTask task;
-    task.id = JsonString(item, "id");
-    task.title = SanitizeMathText(JsonString(item, "title"));
-    task.problem = SanitizeMathText(JsonString(item, "problem"));
+    task.id = device_api::JsonString(item, "id");
+    task.title = SanitizeMathText(device_api::JsonString(item, "title"));
+    task.problem = SanitizeMathText(device_api::JsonString(item, "problem"));
     if (task.problem.empty()) {
-        task.problem = SanitizeMathText(JsonString(item, "question"));
+        task.problem =
+            SanitizeMathText(device_api::JsonString(item, "question"));
     }
-    task.date = JsonString(item, "date");
+    task.date = device_api::JsonString(item, "date");
     if (task.date.empty()) {
-        task.date = JsonString(item, "due_date");
+        task.date = device_api::JsonString(item, "due_date");
     }
-    task.status = JsonString(item, "status");
-    task.feedback = SanitizeMathText(JsonString(item, "feedback"));
-    task.attempts = JsonInt(item, "attempts", 0);
+    task.status = device_api::JsonString(item, "status");
+    task.feedback = SanitizeMathText(device_api::JsonString(item, "feedback"));
+    task.attempts = device_api::JsonInt(item, "attempts");
     if (task.id.empty()) {
         return;
     }
@@ -198,16 +96,16 @@ void ApplyTaskJson(const cJSON* root, MathTask& out) {
     }
     const cJSON* data = cJSON_GetObjectItem(root, "task");
     const cJSON* source = cJSON_IsObject(data) ? data : root;
-    const char* feedback = JsonString(source, "feedback");
+    const char* feedback = device_api::JsonString(source, "feedback");
     if (feedback != nullptr && feedback[0] != '\0') {
         out.feedback = SanitizeMathText(feedback);
     }
-    const char* status = JsonString(source, "status");
+    const char* status = device_api::JsonString(source, "status");
     if (status != nullptr && status[0] != '\0') {
         out.status = status;
     }
-    out.attempts = JsonInt(source, "attempts", out.attempts);
-    const int attempt = JsonInt(root, "attempt", -1);
+    out.attempts = device_api::JsonInt(source, "attempts", nullptr, out.attempts);
+    const int attempt = device_api::JsonInt(root, "attempt", nullptr, -1);
     if (attempt > 0) {
         out.attempts = attempt;
     }
@@ -540,7 +438,7 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
     error.clear();
     tasks.clear();
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
 
@@ -594,7 +492,7 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
     std::string first_error;
     std::string path = "/api/device/v1/math/tasks";
     if (!date.empty()) {
-        path += "?date=" + UrlEncode(date);
+        path += "?date=" + device_api::UrlEncode(date);
     }
     count = fetchOnce(path, first_error);
     if (count < 0) {
@@ -627,7 +525,7 @@ bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
     error.clear();
     tasks.clear();
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
     std::vector<MathTask> cached;
@@ -667,7 +565,8 @@ bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
         if (localtime_r(&back, &tm_back) != nullptr) {
             char day_buf[16];
             strftime(day_buf, sizeof(day_buf), "%Y-%m-%d", &tm_back);
-            pull("/api/device/v1/math/tasks?date=" + UrlEncode(day_buf));
+            pull("/api/device/v1/math/tasks?date=" +
+                 device_api::UrlEncode(day_buf));
         }
     }
     if (fetched.empty()) {
@@ -696,11 +595,11 @@ bool MathClient::UploadAttempt(const std::string& id, std::string wav,
         return false;
     }
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
     const std::string path =
-        "/api/device/v1/math/tasks/" + UrlEncode(id) + "/attempts";
+        "/api/device/v1/math/tasks/" + device_api::UrlEncode(id) + "/attempts";
     std::string body;
     int status = 0;
     if (!HttpRequest("POST", path, token, "audio/wav", std::move(wav), body,
@@ -724,11 +623,11 @@ bool MathClient::FetchFeedback(const std::string& id, MathTask& out,
         return false;
     }
     std::string token;
-    if (!LoadDeviceToken(token, error)) {
+    if (!device_api::LoadDeviceToken(token, error)) {
         return false;
     }
     const std::string path =
-        "/api/device/v1/math/tasks/" + UrlEncode(id) + "/feedback";
+        "/api/device/v1/math/tasks/" + device_api::UrlEncode(id) + "/feedback";
     std::string body;
     int status = 0;
     if (!HttpRequest("GET", path, token, nullptr, "", body, status, error)) {

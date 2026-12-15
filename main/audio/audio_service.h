@@ -72,6 +72,9 @@ enum AudioTaskType {
     kAudioTaskTypeEncodeToSendQueue,
     kAudioTaskTypeEncodeToTestingQueue,
     kAudioTaskTypeDecodeToPlaybackQueue,
+    // PlayPcm 整段排队：一个任务持有一整段 PCM，由输出任务按 60ms 分块写 codec，
+    // 避免 60s 音频被拆成约 1000 个任务把队列和 PSRAM 打满。
+    kAudioTaskTypePlayPcmStream,
 };
 
 struct AudioTask {
@@ -79,6 +82,9 @@ struct AudioTask {
     std::vector<int16_t> pcm;
     uint32_t timestamp;
     uint32_t generation = 0;
+    // 仅 kAudioTaskTypePlayPcmStream 使用：PlayPcm 新请求/清队列会递增它，
+    // 正在播放的旧段据此在 60ms 内自行中止。
+    uint32_t stream_generation = 0;
 };
 
 struct DebugStatistics {
@@ -156,6 +162,15 @@ public:
                        bool flush_preroll = false);
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+
+    // 麦克风租用（直接调用 ReadAudioData 的录音任务用）：
+    // 等 AudioInputTask 停止读麦并让出 I2S 后再返回 true；持有期间 AudioInputTask
+    // 不再读麦，避免两个任务把同一路 I2S 数据分走。必须与 ReleaseMicrophone() 配对。
+    // 兼容旧调用方：非 AudioInputTask 直接调用 ReadAudioData 时会自动登记 300ms
+    // 短租约，因此不调用本接口的既有录音页面也不会再和唤醒词/AFE 抢麦。
+    bool AcquireMicrophone(const char* owner, int timeout_ms = 500);
+    void ReleaseMicrophone(bool force = false);
+
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
 
@@ -213,6 +228,24 @@ private:
     bool service_stopped_ = true;
     bool audio_input_need_warmup_ = false;
     std::mutex wake_word_mutex_;
+
+    // 麦克风输入仲裁：AudioInputTask 与直接 ReadAudioData 调用方（数学/计划/口语等）。
+    // mic_mutex_ 保护租约持有者；codec_read_mutex_ 串行化所有 ReadAudioData 的 I2S
+    // 读取；last_direct_read_us_ 是旧调用方的自动短租约时间戳
+    // （300ms 内有直接读麦就让出输入任务）。
+    std::mutex mic_mutex_;
+    std::condition_variable mic_cv_;
+    TaskHandle_t mic_owner_ = nullptr;
+    std::string mic_owner_name_;
+    std::atomic<bool> input_paused_{false};
+    std::atomic<int64_t> last_direct_read_us_{0};
+    std::atomic<TaskHandle_t> input_task_handle_active_{nullptr};
+    std::mutex codec_read_mutex_;
+
+    // PlayPcm 整段流：generation 递增作废旧段，active 表示输出任务正在分段播放。
+    std::atomic<uint32_t> pcm_stream_generation_{0};
+    std::atomic<bool> pcm_stream_active_{false};
+
     // 保护 opus_decoder_ 的重建（SetDecodeSampleRate）、ResetState（ResetDecoder）
     // 与 Decode（OpusCodecTask）互斥；仅在已持 audio_queue_mutex_ 时再取它（锁序固定）。
     std::recursive_mutex decoder_mutex_;
@@ -230,6 +263,8 @@ private:
     void StartWakeWordInitTask();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
+    // 当前是否应让 AudioInputTask 让出麦克风（显式租约或 300ms 内的直接读麦）。
+    bool DirectMicActive() const;
 };
 
 #endif
