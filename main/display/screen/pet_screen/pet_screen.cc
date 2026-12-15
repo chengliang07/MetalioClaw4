@@ -157,6 +157,9 @@ PetState s_state;
 bool s_has_state = false;
 // 最近一次加载失败：保留缓存画面，点宠物作为重试入口（仅 LVGL 线程访问）。
 bool s_load_failed = false;
+// 网络未就绪/失败时自动重试（最多 2 次，间隔 3s），避免开机后立刻进页只看到一次"网络异常"。
+int s_load_retry_count = 0;
+uint32_t s_load_retry_at_ms = 0;
 std::string s_stage;
 int32_t s_body_base_x = 0;
 int32_t s_body_base_y = 0;
@@ -743,6 +746,10 @@ bool TextSaysGoodbye(const char* text) {
         "先不打扰", "不打扰了", "先歇", "先休息", "有事再", "有事随时",
         "随时喊我", "先这样", "先聊到", "回头见", "再见", "拜拜",
         "我休息一下", "需要我再叫我",
+        // 用户常用"退下"结束对话，模型可能回"好的，我退下啦"等：
+        "退下", "退下了", "告退", "我走了", "走啦", "先走",
+        "晚安", "下次见", "下次聊", "先不聊", "不聊了", "先聊到这",
+        "拜拜啦", "再见啦",
     };
     if (text == nullptr) {
         return false;
@@ -814,6 +821,8 @@ void RefreshVoiceUi() {
     ESP_LOGI(TAG, "voice state -> %d", static_cast<int>(state));
 }
 
+void StartWorker(RequestKind kind);
+
 void OnVoiceTick(lv_timer_t* /*timer*/) {
     auto& app = Application::GetInstance();
     if (!s_screen_active.load(std::memory_order_relaxed)) {
@@ -831,6 +840,16 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
         }
     }
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
+    // 网络异常自动重试：最多 2 次、间隔 3 秒（用户仍可点气泡手动重试）。
+    if (s_load_failed && !s_busy.load(std::memory_order_relaxed) &&
+        s_screen_active.load(std::memory_order_relaxed) &&
+        s_load_retry_count < 2 && s_load_retry_at_ms != 0 &&
+        static_cast<int32_t>(lv_tick_get() - s_load_retry_at_ms) >= 0) {
+        s_load_retry_count++;
+        s_load_retry_at_ms = lv_tick_get() + 3000;
+        ESP_LOGI(TAG, "auto retry pet load (%d/2)", s_load_retry_count);
+        StartWorker(RequestKind::Load);
+    }
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
         s_last_active_ms = lv_tick_get();
     }
@@ -1804,6 +1823,9 @@ void PostRequestResult(RequestResult* result) {
                 s_busy.store(false, std::memory_order_release);
                 if (!resolved->success) {
                     if (resolved->kind == RequestKind::Load) {
+                        if (s_load_retry_count < 2) {
+                            s_load_retry_at_ms = lv_tick_get() + 3000;
+                        }
                         // 失败保留缓存状态，只提示并提供"点我重试"入口。
                         s_load_failed = true;
                         // 设备未绑定/未授权不是网络抖动，保留明确原因，
@@ -1824,6 +1846,8 @@ void PostRequestResult(RequestResult* result) {
                     return;
                 }
                 s_load_failed = false;
+                s_load_retry_count = 0;
+                s_load_retry_at_ms = 0;
                 SetStatus("");
                 SetState(resolved->state);
             },
@@ -1878,6 +1902,8 @@ void OnPetClicked(lv_event_t* /*event*/) {
     // 上次刷新失败时，点宠物当"重试"入口；成功前继续显示缓存。
     if (s_load_failed && !s_busy.load(std::memory_order_relaxed)) {
         s_load_failed = false;
+        s_load_retry_count = 0;
+        s_load_retry_at_ms = 0;
         SetStatus(I18n::T("正在刷新…"));
         StartWorker(RequestKind::Load);
         return;
@@ -2069,8 +2095,16 @@ bool PetScreen::IsActive() {
 }
 
 void PetScreen::ShowUserText(const char* text) {
-    // 对话框只显示 AI 的回答，用户说的话不上屏。
-    (void)text;
+    // 对话中只显示 AI 的回答，用户说的话不显示；但用户说"退下/拜拜/先这样"时，
+    // 本轮回复播完就结束会话回到待唤醒，不能等模型用词恰好命中关键词，
+    // 否则会停在"我在听"但其实对端已经结束。
+    if (!IsActive() || text == nullptr || text[0] == '\0') {
+        return;
+    }
+    if (TextSaysGoodbye(text)) {
+        s_exit_after_speech = true;
+        ESP_LOGI(TAG, "user closing phrase detected, will exit after speech");
+    }
 }
 
 void PetScreen::ShowAssistantText(const char* text) {

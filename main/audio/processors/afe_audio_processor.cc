@@ -280,6 +280,12 @@ void AfeAudioProcessor::AudioProcessorTask() {
             continue;
         }
 
+        // 未在运行（idle / 语音处理已停）时不要 fetch：否则 AFE 会每 150ms 打
+        // "Ringbuffer of AFE is empty" 告警并空转，白耗 CPU/电源。
+        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
+            continue;
+        }
+
         const esp_afe_sr_iface_t* iface = nullptr;
         esp_afe_sr_data_t* data = nullptr;
         {
