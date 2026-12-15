@@ -272,6 +272,8 @@ void SaveCache(const std::vector<MathTask>& tasks) {
 }
 
 // 服务端结果合并进缓存：同 id 以服务端为准，新题追加。
+// 注意：本函数只负责"增/改"，不删除；删除策略由调用方在确认服务端快照完整后
+// 先调 PruneCacheByDate 清理（主列表按当天 prune，历史补拉只增不删）。
 void MergeCache(std::vector<MathTask>& cache,
                 const std::vector<MathTask>& server) {
     for (const auto& item : server) {
@@ -295,6 +297,31 @@ void MergeCache(std::vector<MathTask>& cache,
     if (cache.size() > kMaxCachedTasks) {
         cache.resize(kMaxCachedTasks);
     }
+}
+
+// 主列表请求成功时，服务端返回的是该日期的权威快照：把缓存里同日期、
+// 但服务端已不再返回的题清掉，避免老师撤掉的题永远留在设备上。
+// 只处理本次请求覆盖的日期；更早的历史题继续由 FetchHistory 合并补齐。
+void PruneCacheByDate(std::vector<MathTask>& cache,
+                      const std::vector<MathTask>& server,
+                      const std::string& date) {
+    if (date.empty()) {
+        return;
+    }
+    cache.erase(
+        std::remove_if(cache.begin(), cache.end(),
+                       [&](const MathTask& local) {
+                           if (local.date != date) {
+                               return false;
+                           }
+                           for (const auto& item : server) {
+                               if (!item.id.empty() && item.id == local.id) {
+                                   return false;
+                               }
+                           }
+                           return true;
+                       }),
+        cache.end());
 }
 
 
@@ -511,6 +538,7 @@ std::string MathClient::Today() {
 bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
                        std::string& error) {
     error.clear();
+    tasks.clear();
     std::string token;
     if (!LoadDeviceToken(token, error)) {
         return false;
@@ -569,12 +597,22 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
         path += "?date=" + UrlEncode(date);
     }
     count = fetchOnce(path, first_error);
-    if (count < 0 && error.empty()) {
-        error = first_error;
+    if (count < 0) {
+        // 失败不再当成成功返回：页面保留旧列表并提示重试；这里把缓存回填，
+        // 页面内存列表为空时还能显示"离线缓存"。
+        if (error.empty()) {
+            error = first_error;
+        }
+        tasks = std::move(cached);
+        ESP_LOGW(TAG, "fetch failed (%s), fallback to cache: %u tasks",
+                 error.c_str(), static_cast<unsigned>(tasks.size()));
+        return false;
     }
 
     {
         std::vector<MathTask> server_tasks = std::move(tasks);
+        // 服务端最新列表是当天权威快照：先清掉同日已删除项，再合并。
+        PruneCacheByDate(cached, server_tasks, date);
         MergeCache(cached, server_tasks);
         tasks = std::move(cached);
         SaveCache(tasks);
@@ -587,6 +625,7 @@ bool MathClient::Fetch(const std::string& date, std::vector<MathTask>& tasks,
 bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
                                std::string& error) {
     error.clear();
+    tasks.clear();
     std::string token;
     if (!LoadDeviceToken(token, error)) {
         return false;
@@ -635,6 +674,8 @@ bool MathClient::FetchHistory(std::vector<MathTask>& tasks,
         tasks = std::move(cached);
         return false;
     }
+    // 历史补拉只做增量合并（不 pruned）：include_past / 昨天都只是部分视图，
+    // 不能据此判断其它日期的题已被删除。
     MergeCache(cached, fetched);
     tasks = std::move(cached);
     SaveCache(tasks);

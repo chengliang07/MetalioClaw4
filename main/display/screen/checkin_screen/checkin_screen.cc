@@ -43,8 +43,8 @@ struct Ui {
     lv_obj_t* confirm = nullptr;
 };
 
-// 确认弹窗状态：待确认的行与目标状态。
-size_t s_confirm_index = 0;
+// 确认弹窗状态：按任务 id 绑定（下标会因后台刷新替换 s_tasks 而指到别的任务）。
+std::string s_confirm_id;
 bool s_confirm_target = false;
 // 后台自动刷新：进页面就先刷，之后每 30 秒静默刷一次。
 lv_timer_t* s_refresh_timer = nullptr;
@@ -57,6 +57,7 @@ Filter s_filter = Filter::Pending;
 
 struct FetchResult {
     uint32_t session = 0;
+    uint32_t gen = 0;  // 请求代号：只有最新一代的结果才能落 UI
     bool ok = false;
     std::string error;
     std::vector<CheckinTask> tasks;
@@ -65,7 +66,6 @@ struct FetchResult {
 
 struct CheckResult {
     uint32_t session = 0;
-    size_t index = 0;
     std::string id;
     bool done = false;
     bool ok = false;
@@ -79,11 +79,14 @@ CheckinPeriod s_period;
 std::atomic<bool> s_active{false};
 std::atomic<bool> s_busy{false};
 std::atomic<uint32_t> s_session{0};
+std::atomic<uint32_t> s_fetch_gen{0};
 
 void BuildRows();
 void StartFetch();
 void OnFetchWatch(lv_timer_t* timer);
-void StartCheck(size_t index, bool done);
+void StartCheck(const std::string& id, bool done);
+void StopWatchTimer();
+int FindTaskIndexById(const std::string& id);
 
 void OnToggleClicked(lv_event_t* event);
 void OnConfirmOk(lv_event_t* event);
@@ -140,6 +143,18 @@ void UpdateProgress() {
                   static_cast<unsigned>(done),
                   static_cast<unsigned>(s_tasks.size()));
     SetStatus(buf);
+}
+
+int FindTaskIndexById(const std::string& id) {
+    if (id.empty()) {
+        return -1;
+    }
+    for (size_t i = 0; i < s_tasks.size(); ++i) {
+        if (s_tasks[i].id == id) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 void StyleCheckBox(lv_obj_t* box, bool done) {
@@ -261,7 +276,11 @@ void PostFetch(FetchResult* result) {
                 std::unique_ptr<FetchResult> resolved(
                     static_cast<FetchResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                        s_session.load(std::memory_order_relaxed) ||
+                    resolved->gen !=
+                        s_fetch_gen.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
+                    // 旧页面或已被更新请求取代的结果：直接丢弃，不动 busy。
                     return;
                 }
                 s_busy.store(false, std::memory_order_release);
@@ -274,9 +293,25 @@ void PostFetch(FetchResult* result) {
                 SetPeriodText(s_period);
                 UpdateProgress();
                 BuildRows();
+                if (s_ui.confirm != nullptr) {
+                    // 弹窗打开期间仍有在途刷新到达：按 id 重映射确认目标。
+                    // 任务还在就把本地“待确认”的勾选值贴回去；不在了就关弹窗提示。
+                    const int index = FindTaskIndexById(s_confirm_id);
+                    if (index < 0) {
+                        CloseConfirm();
+                        SetStatus(I18n::T("这条打卡已经不存在，刷新看看"));
+                    } else if (s_tasks[index].done != s_confirm_target) {
+                        s_tasks[index].done = s_confirm_target;
+                        UpdateProgress();
+                        BuildRows();
+                    }
+                }
             },
             result) != LV_RESULT_OK) {
-        s_busy.store(false, std::memory_order_release);
+        if (result->session == s_session.load(std::memory_order_relaxed) &&
+            result->gen == s_fetch_gen.load(std::memory_order_relaxed)) {
+            s_busy.store(false, std::memory_order_release);
+        }
         delete result;
     }
 }
@@ -288,22 +323,21 @@ void OnFetchWatch(lv_timer_t* /*timer*/) {
     }
     const uint32_t elapsed = lv_tick_elaps(s_fetch_start_ms);
     if (elapsed > 12000) {
+        // 只解除 UI loading 并提示，不自动重发 fetch；若旧请求稍后返回，
+        // PostFetch 的 gen/session 校验会决定是否采用。
         ESP_LOGW(TAG, "checkin fetch watchdog release (%ums)", elapsed);
         s_busy.store(false, std::memory_order_release);
         SetStatus(I18n::T("网络有点慢，点刷新重试"));
     } else if (elapsed > 6000) {
-        SetStatus(I18n::T("网络有点慢，正在重试…"));
+        SetStatus(I18n::T("网络有点慢，请稍候…"));
     }
 }
 
 void StartFetch() {
     if (s_busy.exchange(true)) {
-        if (lv_tick_elaps(s_fetch_start_ms) < 12000) {
-            return;
-        }
-        ESP_LOGW(TAG, "checkin fetch stuck >12s, retry anyway");
-        s_busy.store(false, std::memory_order_release);
-        s_busy.store(true, std::memory_order_release);
+        // 正在加载：不再“卡住 12s 就自动重发”，避免并发重复拉取；
+        // 需要重试等当前请求收尾（看门狗会解除 loading 提示用户手动刷新）。
+        return;
     }
     s_fetch_start_ms = lv_tick_get();
     if (s_tasks.empty()) {
@@ -312,6 +346,7 @@ void StartFetch() {
 
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->gen = s_fetch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     if (xTaskCreate(
             [](void* arg) {
@@ -336,14 +371,16 @@ void PostCheck(CheckResult* result) {
                 std::unique_ptr<CheckResult> resolved(
                     static_cast<CheckResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                        s_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
                     return;
                 }
                 if (!resolved->ok) {
-                    // 写回失败：回滚本地状态并刷新列表。
-                    if (resolved->index < s_tasks.size() &&
-                        s_tasks[resolved->index].id == resolved->id) {
-                        s_tasks[resolved->index].done = !resolved->done;
+                    // 写回失败：按 id 定位并回滚本地状态（仅当本地仍是这次乐观值）。
+                    const int index = FindTaskIndexById(resolved->id);
+                    if (index >= 0 &&
+                        s_tasks[index].done == resolved->done) {
+                        s_tasks[index].done = !resolved->done;
                         BuildRows();
                         UpdateProgress();
                     }
@@ -357,14 +394,13 @@ void PostCheck(CheckResult* result) {
     }
 }
 
-void StartCheck(size_t index, bool done) {
-    if (index >= s_tasks.size()) {
+void StartCheck(const std::string& id, bool done) {
+    if (id.empty()) {
         return;
     }
     auto* context = new CheckResult{};
     context->session = s_session.load(std::memory_order_relaxed);
-    context->index = index;
-    context->id = s_tasks[index].id;
+    context->id = id;
     context->done = done;
 
     if (xTaskCreate(
@@ -377,7 +413,8 @@ void StartCheck(size_t index, bool done) {
             },
             "checkin_mark", 6144, context, 4, nullptr) != pdPASS) {
         delete context;
-        if (index < s_tasks.size()) {
+        const int index = FindTaskIndexById(id);
+        if (index >= 0 && s_tasks[index].done == done) {
             s_tasks[index].done = !done;
             BuildRows();
             UpdateProgress();
@@ -408,27 +445,38 @@ void CloseConfirm() {
         lv_obj_delete(s_ui.confirm);
         s_ui.confirm = nullptr;
     }
+    s_confirm_id.clear();
+    s_confirm_target = false;
 }
 
 void OnConfirmCancel(lv_event_t* /*event*/) {
-    if (s_confirm_index < s_tasks.size()) {
-        s_tasks[s_confirm_index].done = !s_confirm_target;  // 撤回刚才那一下
+    const std::string id = s_confirm_id;
+    const bool target = s_confirm_target;
+    CloseConfirm();
+    const int index = FindTaskIndexById(id);
+    if (index >= 0 && s_tasks[index].done == target) {
+        s_tasks[index].done = !target;  // 撤回刚才那一下
         BuildRows();
         UpdateProgress();
     }
-    CloseConfirm();
 }
 
 void OnConfirmOk(lv_event_t* /*event*/) {
-    const size_t index = s_confirm_index;
+    const std::string id = s_confirm_id;
     const bool target = s_confirm_target;
     CloseConfirm();
-    if (index >= s_tasks.size()) {
+    const int index = FindTaskIndexById(id);
+    if (index < 0) {
+        // 确认期间刷新把这条任务刷没了：不提交，提示用户。
+        SetStatus(I18n::T("这条打卡已经不存在，刷新看看"));
         return;
     }
-    BuildRows();
-    UpdateProgress();
-    StartCheck(index, target);
+    if (s_tasks[index].done != target) {
+        s_tasks[index].done = target;
+        BuildRows();
+        UpdateProgress();
+    }
+    StartCheck(id, target);
 }
 
 void ShowConfirm(size_t index, bool target_done) {
@@ -436,7 +484,7 @@ void ShowConfirm(size_t index, bool target_done) {
         return;
     }
     CloseConfirm();
-    s_confirm_index = index;
+    s_confirm_id = s_tasks[index].id;
     s_confirm_target = target_done;
 
     // 透明底：只压一层几乎全透明的遮罩，后面内容照样能看见。
@@ -509,6 +557,10 @@ void OnAutoRefresh(lv_timer_t* /*timer*/) {
     if (!s_active.load(std::memory_order_relaxed)) {
         return;
     }
+    // 确认弹窗打开期间暂缓自动刷新，避免把弹窗里“待确认”的行刷走/改错。
+    if (s_ui.confirm != nullptr) {
+        return;
+    }
     StartFetch();
 }
 
@@ -521,6 +573,13 @@ void StopRefreshTimer() {
     if (s_refresh_timer != nullptr) {
         lv_timer_delete(s_refresh_timer);
         s_refresh_timer = nullptr;
+    }
+}
+
+void StopWatchTimer() {
+    if (s_watch_timer != nullptr) {
+        lv_timer_delete(s_watch_timer);
+        s_watch_timer = nullptr;
     }
 }
 
@@ -545,6 +604,9 @@ void OnDoneFilterClicked(lv_event_t* /*event*/) {
 void ReturnHome() {
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_active.store(false, std::memory_order_release);
+    StopRefreshTimer();
+    StopWatchTimer();
+    CloseConfirm();
     lv_obj_t* old_screen = lv_screen_active();
     lv_obj_t* target = s_return_screen;
     s_return_screen = nullptr;
@@ -571,6 +633,7 @@ void OnScreenUnloaded(lv_event_t* event) {
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_busy.store(false, std::memory_order_release);
     StopRefreshTimer();
+    StopWatchTimer();
     CloseConfirm();
 }
 
@@ -581,6 +644,11 @@ void OnScreenDeleted(lv_event_t* event) {
     }
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_busy.store(false, std::memory_order_release);
+    StopRefreshTimer();
+    StopWatchTimer();
+    s_confirm_id.clear();
+    s_confirm_target = false;
     // 保留 s_tasks / s_period 作为下次进入的缓存，进来先画再刷。
     s_ui = Ui{};
 }
@@ -727,6 +795,8 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_active.store(true, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_busy.store(false, std::memory_order_release);
+        s_confirm_id.clear();
+        s_confirm_target = false;
         s_filter = Filter::Pending;
         UpdateFilterButtons();
         SetPeriodText(s_period);
@@ -743,5 +813,8 @@ void CheckinScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_active.store(false, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_busy.store(false, std::memory_order_release);
+        StopRefreshTimer();
+        StopWatchTimer();
+        CloseConfirm();
     }
 }

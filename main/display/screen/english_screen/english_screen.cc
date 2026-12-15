@@ -1,5 +1,6 @@
 #include "english_screen.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -198,7 +199,6 @@ std::string StripPartOfSpeech(const std::string& text) {
 enum class RequestKind : uint8_t {
     Tasks,
     Review,
-    Result,
 };
 
 struct EnglishUi {
@@ -271,15 +271,15 @@ void SaveTasksCacheAsync(const EnglishTaskList& tasks, std::time_t timestamp) {
     }
 }
 
-// 列表写入 SD 后，冷启动首次进入也能先显示上次的任务。
-void LoadTasksCache() {
+// 解析 SD 上的任务列表缓存（只在后台 worker 里调用，调用方需持
+// s_tasks_cache_mutex）。不直接改 UI 全局状态。
+void ParseTasksCacheFile(EnglishTaskList& tasks, std::time_t& timestamp,
+                         bool& has_timestamp) {
     FILE* file = std::fopen(kTasksCachePath, "r");
     if (file == nullptr) {
         return;
     }
-    EnglishTaskList tasks;
     char line[512];
-    bool has_timestamp = false;
     while (std::fgets(line, sizeof(line), file) != nullptr) {
         std::string text(line);
         while (!text.empty() &&
@@ -290,9 +290,9 @@ void LoadTasksCache() {
             continue;
         }
         if (!has_timestamp && text.front() == '#') {
-            const long long timestamp = std::atoll(text.c_str() + 1);
-            if (timestamp > 0) {
-                s_tasks_cache_at = static_cast<std::time_t>(timestamp);
+            const long long parsed = std::atoll(text.c_str() + 1);
+            if (parsed > 0) {
+                timestamp = static_cast<std::time_t>(parsed);
                 has_timestamp = true;
             }
             continue;
@@ -321,14 +321,6 @@ void LoadTasksCache() {
         tasks.push_back(std::move(task));
     }
     std::fclose(file);
-    if (!tasks.empty()) {
-        s_cached_tasks = std::move(tasks);
-        s_cache_valid = true;
-        if (!has_timestamp) {
-            // 兼容旧缓存：先视为刚写入，避免升级后首次进入又强制刷新。
-            s_tasks_cache_at = std::time(nullptr);
-        }
-    }
 }
 EnglishReview s_review;
 std::string s_current_task_id;
@@ -342,6 +334,8 @@ lv_timer_t* s_choice_feedback_timer = nullptr;
 // 进入一条短句时自动读音的重试定时器（只跑一次）。
 lv_timer_t* s_auto_pronounce_timer = nullptr;
 int s_auto_pronounce_attempt = 0;
+// 复习内容加载看门狗定时器（只跑一次）。
+lv_timer_t* s_review_load_timer = nullptr;
 std::atomic<bool> s_screen_active{false};
 std::atomic<bool> s_busy{false};
 std::atomic<int> s_busy_kind{0};
@@ -352,6 +346,8 @@ std::atomic<uint32_t> s_request_generation{0};
 std::atomic<bool> s_submit_busy{false};
 std::atomic<uint32_t> s_pronounce_generation{0};
 std::atomic<bool> s_pronounce_retried{false};
+// 每次点任务/离开复习都自增：用于丢弃过期的“读复习缓存”后台结果。
+std::atomic<uint32_t> s_task_open_generation{0};
 std::string s_pronounce_url;
 
 // 复习中断后保留进度：只保留在当前固件进程内，不做跨重启持久化。
@@ -387,6 +383,13 @@ void CancelAutoPronounce() {
     }
 }
 
+void CancelReviewLoadTimeout() {
+    if (s_review_load_timer != nullptr) {
+        lv_timer_delete(s_review_load_timer);
+        s_review_load_timer = nullptr;
+    }
+}
+
 bool RestoreReviewProgress(const std::string& task_id) {
     if (!s_has_history || s_history_task_id != task_id ||
         s_history_review.entries.empty() ||
@@ -418,17 +421,34 @@ void SetStatus(const char* text) {
     }
 }
 
-void PostSetStatus(const char* text) {
+struct StatusMessage {
+    uint32_t session = 0;
+    std::string text;
+};
+
+// 异步写状态栏统一按 session 过滤：旧页面/旧请求的提示不会写到新页面上。
+void PostSetStatusForSession(const char* text, uint32_t session) {
     if (text == nullptr) {
         return;
     }
-    lv_async_call(
-        [](void* data) {
-            std::unique_ptr<std::string> message(
-                static_cast<std::string*>(data));
-            SetStatus(message->c_str());
-        },
-        new std::string(text));
+    auto* message = new StatusMessage{session, text};
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<StatusMessage> message(
+                    static_cast<StatusMessage*>(data));
+                if (!s_screen_active.load(std::memory_order_acquire) ||
+                    message->session != CurrentSession()) {
+                    return;
+                }
+                SetStatus(message->text.c_str());
+            },
+            message) != LV_RESULT_OK) {
+        delete message;
+    }
+}
+
+void PostSetStatus(const char* text) {
+    PostSetStatusForSession(text, CurrentSession());
 }
 
 void ResetContentRefs() {
@@ -531,7 +551,7 @@ void OnChoiceClicked(lv_event_t* event);
 void OnRememberedClicked(lv_event_t* /*event*/);
 void OnForgottenClicked(lv_event_t* /*event*/);
 void StartTasksWorker();
-void StartReviewWorker(const std::string& task_id);
+bool StartReviewWorker(const std::string& task_id);
 void StartSubmitWorker(const std::string& result);
 void BuildTaskList();
 void BuildReview();
@@ -554,7 +574,8 @@ void AdvanceAfterChoiceFeedback() {
         BuildComplete();
         return;
     }
-    SetStatus(I18n::T("结果已保存"));
+    // 状态栏交给提交 worker 的完成回调：成功才显示“结果已保存”，
+    // 4xx/重试耗尽/队列满时不能被这里覆盖成“已保存”。
     s_current_index++;
     s_stage = 0;
     BuildReview();
@@ -863,7 +884,8 @@ void BuildComplete() {
     s_in_review = false;
     ShowCenteredMessage(
         I18n::T("本次复习完成\n未掌握的短句已加入成长记录"), true);
-    SetStatus(I18n::T("复习完成"));
+    // 不再用“复习完成”覆盖状态栏：最后一题的保存结果（成功/4xx/重试耗尽）
+    // 由提交回调写入，不能在这里被盖掉。
 }
 
 void PostRequestResult(RequestResult* result) {
@@ -888,10 +910,10 @@ void PostRequestResult(RequestResult* result) {
                 s_busy.store(false, std::memory_order_release);
                 s_busy_kind.store(0, std::memory_order_relaxed);
                 s_busy_generation.store(0, std::memory_order_relaxed);
+                if (resolved->kind == RequestKind::Review) {
+                    CancelReviewLoadTimeout();
+                }
                 if (!resolved->error.empty()) {
-                    if (resolved->kind == RequestKind::Result) {
-                        s_choice_locked = false;
-                    }
                     if (resolved->kind == RequestKind::Review) {
                         ShowCenteredMessage(resolved->error.c_str(), true);
                     }
@@ -905,6 +927,11 @@ void PostRequestResult(RequestResult* result) {
                         s_cache_valid = true;
                         s_tasks_cache_at = std::time(nullptr);
                         SaveTasksCacheAsync(s_tasks, s_tasks_cache_at);
+                        if (!s_current_task_id.empty()) {
+                            // 用户已经点进某个任务（正在后台读缓存/复习）：
+                            // 列表数据静默更新，不能把当前页面盖回任务列表。
+                            break;
+                        }
                         BuildTaskList();
                         SetStatus(s_tasks.empty()
                                       ? I18n::T("还未收到任务")
@@ -929,9 +956,6 @@ void PostRequestResult(RequestResult* result) {
                                               : s_review.label.c_str());
                             }
                         }
-                        break;
-                    case RequestKind::Result:
-                        PostSetStatus(I18n::T("结果已保存"));
                         break;
                 }
             },
@@ -1006,6 +1030,88 @@ void FinishWorkerTask() {
 #endif
 }
 
+// ---------- 任务列表缓存（SD 读取，后台任务 + lv_async_call 回 UI）----------
+
+struct TasksCacheLoadArg {
+    uint32_t session = 0;
+};
+
+struct TasksCacheLoadResult {
+    uint32_t session = 0;
+    EnglishTaskList tasks;
+    std::time_t timestamp = 0;
+    bool has_timestamp = false;
+};
+
+void OnTasksCacheLoaded(void* arg) {
+    std::unique_ptr<TasksCacheLoadResult> result(
+        static_cast<TasksCacheLoadResult*>(arg));
+    if (!s_screen_active.load(std::memory_order_acquire) ||
+        result->session != CurrentSession()) {
+        return;
+    }
+    // 网络结果已经先到：保留新数据，不用旧缓存覆盖。
+    if (s_cache_valid) {
+        return;
+    }
+    if (result->tasks.empty()) {
+        // 没有可用缓存：回到空列表占位，马上走网络。
+        BuildTaskList();
+        SetStatus(I18n::T("正在加载任务..."));
+        StartTasksWorker();
+        return;
+    }
+    const bool has_timestamp =
+        result->has_timestamp && result->timestamp > 0;
+    s_cached_tasks = std::move(result->tasks);
+    s_cache_valid = true;
+    // 兼容旧缓存：没有 #timestamp 时视为刚写入，不强制刷新。
+    s_tasks_cache_at =
+        has_timestamp ? result->timestamp : std::time(nullptr);
+    s_tasks = s_cached_tasks;
+    BuildTaskList();
+    const bool cache_fresh =
+        s_tasks_cache_at != 0 &&
+        std::time(nullptr) - s_tasks_cache_at < kTasksCacheFreshSeconds;
+    if (cache_fresh) {
+        SetStatus(I18n::T("选择任务开始复习"));
+    } else {
+        SetStatus(I18n::T("正在刷新任务..."));
+        StartTasksWorker();
+    }
+}
+
+void TasksCacheLoadWorker(void* arg) {
+    std::unique_ptr<TasksCacheLoadArg> job(
+        static_cast<TasksCacheLoadArg*>(arg));
+    auto* result = new TasksCacheLoadResult;
+    result->session = job->session;
+    {
+        std::lock_guard<std::mutex> lock(s_tasks_cache_mutex);
+        ParseTasksCacheFile(result->tasks, result->timestamp,
+                            result->has_timestamp);
+    }
+    if (lv_async_call(OnTasksCacheLoaded, result) != LV_RESULT_OK) {
+        delete result;
+    }
+    FinishWorkerTask();
+}
+
+void StartTasksCacheLoadWorker() {
+    auto* arg = new TasksCacheLoadArg{CurrentSession()};
+    if (CreateWorkerTask(TasksCacheLoadWorker, "eng_tasks_cache", 8192,
+                         arg) == pdPASS) {
+        return;
+    }
+    delete arg;
+    // 起不了后台任务时退回：空列表占位 + 直接走网络，避免卡在占位页。
+    BuildTaskList();
+    SetStatus(I18n::T("正在加载任务..."));
+    StartTasksWorker();
+}
+
+// ---------- 任务列表 / 复习内容网络请求 ----------
+
 void StartTasksWorker() {
     auto* context = new RequestResult{};
     context->kind = RequestKind::Tasks;
@@ -1022,18 +1128,20 @@ void StartTasksWorker() {
             },
             "english_tasks", 8192, context) != pdPASS) {
         s_busy.store(false, std::memory_order_release);
+        s_busy_kind.store(0, std::memory_order_relaxed);
+        s_busy_generation.store(0, std::memory_order_relaxed);
         delete context;
         SetStatus(I18n::T("加载任务失败"));
     }
 }
 
-void StartReviewWorker(const std::string& task_id) {
+bool StartReviewWorker(const std::string& task_id) {
     auto* context = new RequestResult{};
     context->kind = RequestKind::Review;
     context->task_id = task_id;
     if (!BeginRequest(context)) {
         SetStatus(I18n::T("上一请求还在处理，请稍候"));
-        return;
+        return false;
     }
     if (CreateWorkerTask(
             [](void* arg) {
@@ -1045,10 +1153,134 @@ void StartReviewWorker(const std::string& task_id) {
             },
             "english_review", 16384, context) != pdPASS) {
         s_busy.store(false, std::memory_order_release);
+        s_busy_kind.store(0, std::memory_order_relaxed);
+        s_busy_generation.store(0, std::memory_order_relaxed);
         delete context;
         SetStatus(I18n::T("加载复习内容失败"));
+        return false;
+    }
+    return true;
+}
+
+// 复习内容加载看门狗：大任务 HTTP 超时 12s + 等全局闸门 5s，这里放到 20s。
+void ArmReviewLoadTimeout(const std::string& task_id) {
+    CancelReviewLoadTimeout();
+    auto* loading_task_id = new std::string(task_id);
+    s_review_load_timer = lv_timer_create(
+        [](lv_timer_t* timer) {
+            std::unique_ptr<std::string> task_id(
+                static_cast<std::string*>(lv_timer_get_user_data(timer)));
+            s_review_load_timer = nullptr;
+            lv_timer_delete(timer);
+            if (!s_busy.load(std::memory_order_relaxed) ||
+                s_busy_kind.load(std::memory_order_relaxed) !=
+                    static_cast<int>(RequestKind::Review) ||
+                s_current_task_id != *task_id) {
+                return;
+            }
+            ShowCenteredMessage(I18n::T("加载复习内容超时，请返回重试"), true);
+            SetStatus(I18n::T("加载超时"));
+            // 让迟到的复习结果失效，避免超时返回列表后又被旧结果拉回复习页。
+            s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+            s_busy.store(false, std::memory_order_release);
+            s_busy_kind.store(0, std::memory_order_relaxed);
+            s_busy_generation.store(0, std::memory_order_relaxed);
+        },
+        20000, loading_task_id);
+    if (s_review_load_timer != nullptr) {
+        lv_timer_set_repeat_count(s_review_load_timer, 1);
     }
 }
+
+// ---------- 复习缓存（SD 读取，后台任务 + lv_async_call 回 UI）----------
+
+struct ReviewCacheLoadArg {
+    uint32_t session = 0;
+    uint32_t open_generation = 0;
+    std::string task_id;
+};
+
+struct ReviewCacheLoadResult {
+    uint32_t session = 0;
+    uint32_t open_generation = 0;
+    std::string task_id;
+    EnglishReview review;
+    bool cache_fresh = false;
+};
+
+void OnReviewCacheLoaded(void* arg) {
+    std::unique_ptr<ReviewCacheLoadResult> result(
+        static_cast<ReviewCacheLoadResult*>(arg));
+    if (!s_screen_active.load(std::memory_order_acquire) ||
+        result->session != CurrentSession() ||
+        result->open_generation !=
+            s_task_open_generation.load(std::memory_order_relaxed) ||
+        s_current_task_id != result->task_id) {
+        return;
+    }
+    if (!result->review.entries.empty()) {
+        CancelReviewLoadTimeout();
+        s_review = std::move(result->review);
+        s_current_task_id = result->task_id;
+        s_current_index = 0;
+        s_stage = 0;
+        s_in_review = true;
+        BuildReview();
+        if (result->cache_fresh) {
+            SetStatus(I18n::T("已恢复上次复习进度"));
+        } else {
+            SetStatus(I18n::T("已显示缓存，后台更新中"));
+            StartReviewWorker(result->task_id);
+        }
+        return;
+    }
+    // 没有缓存：继续显示加载占位，转网络请求。
+    SetStatus(I18n::T("正在加载复习内容..."));
+    if (StartReviewWorker(result->task_id)) {
+        ArmReviewLoadTimeout(result->task_id);
+    } else {
+        ShowCenteredMessage(I18n::T("加载复习内容失败，请返回重试"), true);
+        SetStatus(I18n::T("加载失败"));
+    }
+}
+
+void ReviewCacheLoadWorker(void* arg) {
+    std::unique_ptr<ReviewCacheLoadArg> job(
+        static_cast<ReviewCacheLoadArg*>(arg));
+    auto* result = new ReviewCacheLoadResult;
+    result->session = job->session;
+    result->open_generation = job->open_generation;
+    result->task_id = job->task_id;
+    std::string cache_error;
+    result->review =
+        EnglishClient::LoadCachedReview(job->task_id, cache_error);
+    result->cache_fresh = EnglishClient::IsReviewCacheFresh(
+        job->task_id, static_cast<int>(kTasksCacheFreshSeconds));
+    if (lv_async_call(OnReviewCacheLoaded, result) != LV_RESULT_OK) {
+        delete result;
+    }
+    FinishWorkerTask();
+}
+
+void StartReviewCacheLoadWorker(const std::string& task_id) {
+    auto* arg = new ReviewCacheLoadArg{
+        CurrentSession(),
+        s_task_open_generation.load(std::memory_order_relaxed), task_id};
+    if (CreateWorkerTask(ReviewCacheLoadWorker, "eng_reviewcache", 8192,
+                         arg) == pdPASS) {
+        return;
+    }
+    delete arg;
+    // 后台任务起不来时直接走网络（仍在 worker 里请求，不阻塞 LVGL）。
+    if (StartReviewWorker(task_id)) {
+        ArmReviewLoadTimeout(task_id);
+    } else {
+        ShowCenteredMessage(I18n::T("加载复习内容失败，请返回重试"), true);
+        SetStatus(I18n::T("加载失败"));
+    }
+}
+
+// ---------- 结果提交队列 ----------
 
 struct PendingSubmit {
     std::string task_id;
@@ -1059,52 +1291,69 @@ struct PendingSubmit {
 // （之前 busy 直接 return，UI 仍显示"已保存"，一行记录就没了）。
 std::deque<PendingSubmit> s_pending_submits;
 constexpr size_t kMaxPendingSubmits = 8;
+// 5xx/网络错误：最多尝试 4 次，退避 1s/2s/4s；4xx 不重试直接丢弃。
+constexpr int kSubmitMaxAttempts = 4;
+constexpr uint32_t kSubmitRetryBaseMs = 1000;
+constexpr uint32_t kSubmitRetryMaxMs = 4000;
 
-void PostSubmitNext();
+struct SubmitJob {
+    uint32_t session = 0;
+    PendingSubmit submit;
+};
 
-bool BeginSubmit(const std::string& task_id, const std::string& word_id,
-                 const std::string& result) {
-    if (s_submit_busy.exchange(true, std::memory_order_acq_rel)) {
-        return false;
-    }
-    auto* context = new RequestResult{};
-    context->kind = RequestKind::Result;
-    context->task_id = task_id;
-    context->word_id = word_id;
-    context->result = result;
-    // 结果保存走独立任务，不占用全局 busy 锁：
-    // 否则一题的 POST 未返回时，列表刷新和进入下一任务都会被挡 5 秒。
-    SetStatus(I18n::T("正在保存结果..."));
-    if (CreateWorkerTask(
-            [](void* arg) {
-                auto* request = static_cast<RequestResult*>(arg);
-                const bool ok = EnglishClient::SubmitResult(
-                    request->task_id, request->word_id, request->result,
-                    request->error);
-                if (!ok && request->error.empty()) {
-                    request->error = "保存结果失败";
-                }
-                if (ok) {
-                    PostSetStatus(I18n::T("结果已保存"));
-                } else {
-                    PostSetStatus(request->error.c_str());
-                }
-                delete request;
-                s_submit_busy.store(false, std::memory_order_release);
-                // 回到 LVGL 线程把排队中的下一条发出去。
-                PostSubmitNext();
-                FinishWorkerTask();
-            },
-            "english_result", 8192, context) != pdPASS) {
-        delete context;
-        s_submit_busy.store(false, std::memory_order_release);
-        SetStatus(I18n::T("保存结果失败"));
-    }
-    return true;
+struct SubmitFinished {
+    uint32_t session = 0;
+    bool ok = false;
+    std::string message;
+};
+
+// 离页/换页时清空队列并交还 busy，旧 worker 的结果会被 session 过滤掉。
+void ResetSubmitState() {
+    s_pending_submits.clear();
+    s_submit_busy.store(false, std::memory_order_release);
 }
 
-void DrainPendingSubmitAsync(void* /*arg*/) {
+// 分片等待：unload/切 session 后 100ms 内退出重试，不会继续提交。
+bool WaitForSubmitSession(uint32_t session, uint32_t delay_ms) {
+    uint32_t elapsed = 0;
+    while (elapsed < delay_ms) {
+        if (!s_screen_active.load(std::memory_order_acquire) ||
+            CurrentSession() != session) {
+            return false;
+        }
+        const uint32_t step = std::min<uint32_t>(100, delay_ms - elapsed);
+        vTaskDelay(pdMS_TO_TICKS(step));
+        elapsed += step;
+    }
+    return s_screen_active.load(std::memory_order_acquire) &&
+           CurrentSession() == session;
+}
+
+void DrainSubmitQueue();
+void LaunchSubmitWorker(const PendingSubmit& submit, uint32_t session);
+
+void OnSubmitFinished(void* arg) {
+    std::unique_ptr<SubmitFinished> done(
+        static_cast<SubmitFinished*>(arg));
+    if (!s_screen_active.load(std::memory_order_acquire) ||
+        done->session != CurrentSession()) {
+        // 已离页/换页：不写新页面状态栏，也不动新页面的提交状态。
+        return;
+    }
+    s_submit_busy.store(false, std::memory_order_release);
+    if (done->ok) {
+        SetStatus(I18n::T("结果已保存"));
+    } else {
+        SetStatus(done->message.c_str());
+    }
+    DrainSubmitQueue();
+}
+
+void DrainSubmitQueue() {
     if (s_submit_busy.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!s_screen_active.load(std::memory_order_acquire)) {
         return;
     }
     if (s_pending_submits.empty()) {
@@ -1112,13 +1361,86 @@ void DrainPendingSubmitAsync(void* /*arg*/) {
     }
     PendingSubmit next = std::move(s_pending_submits.front());
     s_pending_submits.pop_front();
-    BeginSubmit(next.task_id, next.word_id, next.result);
+    s_submit_busy.store(true, std::memory_order_release);
+    LaunchSubmitWorker(next, CurrentSession());
 }
 
-void PostSubmitNext() { lv_async_call(DrainPendingSubmitAsync, nullptr); }
+void LaunchSubmitWorker(const PendingSubmit& submit, uint32_t session) {
+    auto* job = new SubmitJob{session, submit};
+    const BaseType_t created = CreateWorkerTask(
+        [](void* arg) {
+            std::unique_ptr<SubmitJob> job(static_cast<SubmitJob*>(arg));
+            const uint32_t session = job->session;
+            std::string error;
+            bool ok = false;
+            for (int attempt = 1; attempt <= kSubmitMaxAttempts; ++attempt) {
+                if (!s_screen_active.load(std::memory_order_acquire) ||
+                    CurrentSession() != session) {
+                    // 已离页：不再提交，也不再写 UI。
+                    FinishWorkerTask();
+                    return;
+                }
+                int http_status = 0;
+                const EnglishSubmitOutcome outcome =
+                    EnglishClient::SubmitResult(
+                        job->submit.task_id, job->submit.word_id,
+                        job->submit.result, error, &http_status);
+                if (outcome == EnglishSubmitOutcome::kOk) {
+                    ok = true;
+                    break;
+                }
+                ESP_LOGW(TAG,
+                         "submit failed: attempt=%d/%d status=%d outcome=%d: %s",
+                         attempt, kSubmitMaxAttempts, http_status,
+                         static_cast<int>(outcome), error.c_str());
+                if (outcome == EnglishSubmitOutcome::kClientError) {
+                    // 4xx：请求本身被拒绝，重试无意义，丢弃并提示。
+                    break;
+                }
+                if (attempt >= kSubmitMaxAttempts) {
+                    // 重试耗尽：丢弃队首并提示，避免队列永久卡死。
+                    break;
+                }
+                uint32_t delay = kSubmitRetryBaseMs << (attempt - 1);
+                if (delay > kSubmitRetryMaxMs) {
+                    delay = kSubmitRetryMaxMs;
+                }
+                if (!WaitForSubmitSession(session, delay)) {
+                    FinishWorkerTask();
+                    return;
+                }
+            }
+            if (!s_screen_active.load(std::memory_order_acquire) ||
+                CurrentSession() != session) {
+                FinishWorkerTask();
+                return;
+            }
+            auto* done = new SubmitFinished;
+            done->session = session;
+            done->ok = ok;
+            if (!ok) {
+                if (error.empty()) {
+                    done->message = I18n::T("保存结果失败");
+                } else {
+                    done->message = error;
+                }
+            }
+            if (lv_async_call(OnSubmitFinished, done) != LV_RESULT_OK) {
+                delete done;
+            }
+            FinishWorkerTask();
+        },
+        "english_result", 8192, job);
+    if (created != pdPASS) {
+        delete job;
+        s_submit_busy.store(false, std::memory_order_release);
+        SetStatus(I18n::T("保存结果失败"));
+    }
+}
 
 void StartSubmitWorker(const std::string& result) {
-    if (s_current_task_id.empty() ||
+    if (!s_screen_active.load(std::memory_order_acquire) ||
+        s_current_task_id.empty() ||
         s_current_index >= s_review.entries.size()) {
         return;
     }
@@ -1127,16 +1449,23 @@ void StartSubmitWorker(const std::string& result) {
         ESP_LOGW(TAG, "skip result submit: entry has no server word_id");
         return;
     }
-    if (BeginSubmit(s_current_task_id, entry.word_id, result)) {
+    if (s_submit_busy.load(std::memory_order_acquire) &&
+        s_pending_submits.size() >= kMaxPendingSubmits) {
+        // 队列满时保留已排队的答案，明确告知本题结果没有保存，
+        // 而不是像以前那样静默 pop_front 丢掉最早的一条。
+        ESP_LOGW(TAG, "submit queue full, drop newest (%s/%s)",
+                 s_current_task_id.c_str(), entry.word_id.c_str());
+        SetStatus(I18n::T("保存队列已满，本题结果未保存"));
         return;
     }
-    if (s_pending_submits.size() >= kMaxPendingSubmits) {
-        s_pending_submits.pop_front();
+    PendingSubmit submit{s_current_task_id, entry.word_id, result};
+    const bool start_now = !s_submit_busy.load(std::memory_order_acquire) &&
+                           s_pending_submits.empty();
+    s_pending_submits.push_back(std::move(submit));
+    if (start_now) {
+        SetStatus(I18n::T("正在保存结果..."));
     }
-    s_pending_submits.push_back(
-        PendingSubmit{s_current_task_id, entry.word_id, result});
-    ESP_LOGW(TAG, "submit busy, queued (%u pending)",
-             static_cast<unsigned>(s_pending_submits.size()));
+    DrainSubmitQueue();
 }
 
 void OnTaskClicked(lv_event_t* event) {
@@ -1146,6 +1475,9 @@ void OnTaskClicked(lv_event_t* event) {
         return;
     }
     const std::string task_id = s_tasks[index].id;
+    // 新的一次任务打开：让上一次还没回来的缓存读取结果失效。
+    s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
+    CancelReviewLoadTimeout();
     if (s_tasks[index].phrase_count <= 0) {
         ShowCenteredMessage(I18n::T("暂无复习短句"), true);
         SetStatus(I18n::T("暂无复习短句"));
@@ -1156,53 +1488,17 @@ void OnTaskClicked(lv_event_t* event) {
         SetStatus(I18n::T("已恢复上次复习进度"));
         return;
     }
-    std::string cache_error;
-    const EnglishReview cached_review =
-        EnglishClient::LoadCachedReview(task_id, cache_error);
-    if (!cached_review.entries.empty()) {
-        s_review = cached_review;
-        s_current_task_id = task_id;
-        s_current_index = 0;
-        s_stage = 0;
-        s_in_review = true;
-        BuildReview();
-        if (EnglishClient::IsReviewCacheFresh(
-                task_id, static_cast<int>(kTasksCacheFreshSeconds))) {
-            SetStatus(I18n::T("已恢复上次复习进度"));
-        } else {
-            SetStatus(I18n::T("已显示缓存，后台更新中"));
-            StartReviewWorker(task_id);
-        }
-        return;
-    }
+    // 不再在 LVGL 线程同步读 SD：先显示加载占位，缓存放后台读，
+    // 读完由 OnReviewCacheLoaded 决定直接显示缓存还是继续走网络。
     s_review = EnglishReview{};
     s_current_task_id = task_id;
     s_current_index = 0;
     s_stage = 0;
+    // 加载期间按“复习中”处理：返回键回任务列表（不是直接退出英语页）。
+    s_in_review = true;
     ShowCenteredMessage(I18n::T("正在加载复习内容..."), false, true);
     SetStatus(I18n::T("正在加载复习内容..."));
-    StartReviewWorker(task_id);
-    auto* loading_task_id = new std::string(task_id);
-    lv_timer_create(
-        [](lv_timer_t* timer) {
-            std::unique_ptr<std::string> task_id(
-                static_cast<std::string*>(lv_timer_get_user_data(timer)));
-            if (!s_busy.load(std::memory_order_relaxed) ||
-                s_busy_kind.load(std::memory_order_relaxed) !=
-                    static_cast<int>(RequestKind::Review) ||
-                s_current_task_id != *task_id) {
-                lv_timer_delete(timer);
-                return;
-            }
-            ShowCenteredMessage(I18n::T("加载复习内容超时，请返回重试"), true);
-            SetStatus(I18n::T("加载超时"));
-            s_busy.store(false, std::memory_order_release);
-            s_busy_kind.store(0, std::memory_order_relaxed);
-            s_busy_generation.store(0, std::memory_order_relaxed);
-            lv_timer_delete(timer);
-        },
-        // 大任务（几十条短句）网络返回可能超过 8 秒，这里放到 HTTP 超时之后。
-        15000, loading_task_id);
+    StartReviewCacheLoadWorker(task_id);
 }
 
 void OnCardClicked(lv_event_t* /*event*/) {
@@ -1393,6 +1689,13 @@ void OnChoiceClicked(lv_event_t* event) {
 
 void OnBackToListClicked(lv_event_t* /*event*/) {
     CancelChoiceFeedback();
+    CancelReviewLoadTimeout();
+    // 离开复习：让还在后台读缓存 / 拉复习内容的旧结果失效。
+    s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (s_busy_kind.load(std::memory_order_relaxed) ==
+        static_cast<int>(RequestKind::Review)) {
+        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+    }
     s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
     s_pronounce_url.clear();
     PodcastPlayer::SetEventCallback(nullptr, nullptr);
@@ -1424,7 +1727,12 @@ void OnFlipChoiceClicked(const char* result) {
             AdvanceAfterChoiceFeedback();
         },
         kChoiceFeedbackMs, nullptr);
-    lv_timer_set_repeat_count(s_choice_feedback_timer, 1);
+    if (s_choice_feedback_timer == nullptr) {
+        // 定时器创建失败也要推进，不能把翻卡锁死。
+        AdvanceAfterChoiceFeedback();
+    } else {
+        lv_timer_set_repeat_count(s_choice_feedback_timer, 1);
+    }
 }
 
 void OnRememberedClicked(lv_event_t* /*event*/) {
@@ -1436,6 +1744,9 @@ void OnForgottenClicked(lv_event_t* /*event*/) {
 }
 
 void ReturnHome() {
+    CancelReviewLoadTimeout();
+    ResetSubmitState();
+    s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_request_generation.fetch_add(1, std::memory_order_acq_rel);
     s_screen_active.store(false, std::memory_order_release);
@@ -1469,7 +1780,14 @@ void ReturnHome() {
 void HandleBack() {
     // 反馈定时器到期前就返回：取消定时器，避免它在新列表页上推进/重建内容。
     CancelChoiceFeedback();
+    CancelReviewLoadTimeout();
     if (s_in_review) {
+        // 正在加载/复习：让还没回来的缓存/网络结果失效，返回任务列表。
+        s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
+        if (s_busy_kind.load(std::memory_order_relaxed) ==
+            static_cast<int>(RequestKind::Review)) {
+            s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        }
         SaveReviewProgress();
         s_review = EnglishReview{};
         s_current_task_id.clear();
@@ -1497,15 +1815,19 @@ void OnScreenUnloaded(lv_event_t* event) {
     }
     CancelChoiceFeedback();
     CancelAutoPronounce();
+    CancelReviewLoadTimeout();
+    // 离页即停止提交：清空排队结果并交还 busy，旧 worker 由 session 过滤。
+    ResetSubmitState();
+    s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
     s_bound_screen = nullptr;
     s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
     s_pronounce_url.clear();
     PodcastPlayer::SetEventCallback(nullptr, nullptr);
     PodcastPlayer::Stop();
-    s_screen_active.store(false, std::memory_order_release);
-    s_busy.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+    s_screen_active.store(false, std::memory_order_release);
+    s_busy.store(false, std::memory_order_release);
     s_tasks.clear();
     s_review = EnglishReview{};
     s_current_task_id.clear();
@@ -1602,44 +1924,56 @@ void EnglishScreen::LifecycleCallback(screen_lifecycle_event_t event) {
     if (event == SCREEN_LIFECYCLE_LOAD) {
         ESP_LOGI(TAG, "load: english_screen");
         Application::GetInstance().SetVoiceUiDesired(false);
-        s_screen_active.store(true, std::memory_order_release);
+        // 先换 session 再置 active，避免旧页面的 worker 看到 active=true
+        // 却还读到旧 session 而继续提交。
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_busy.store(false, std::memory_order_release);
+        s_busy_kind.store(0, std::memory_order_relaxed);
+        s_busy_generation.store(0, std::memory_order_relaxed);
+        s_busy_since_us.store(0, std::memory_order_relaxed);
+        CancelReviewLoadTimeout();
+        s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
+        ResetSubmitState();
         s_tasks.clear();
         s_review = EnglishReview{};
         s_current_task_id.clear();
         s_current_index = 0;
         s_stage = 0;
         s_in_review = false;
-        if (!s_cache_valid) {
-            LoadTasksCache();
-        }
-        const bool cache_fresh =
-            s_cache_valid && s_tasks_cache_at != 0 &&
-            std::time(nullptr) - s_tasks_cache_at <
-                kTasksCacheFreshSeconds;
+        s_screen_active.store(true, std::memory_order_release);
         if (s_cache_valid) {
+            // 进程内已有缓存：直接渲染，不碰 SD。
             s_tasks = s_cached_tasks;
             BuildTaskList();
+            const bool cache_fresh =
+                s_tasks_cache_at != 0 &&
+                std::time(nullptr) - s_tasks_cache_at <
+                    kTasksCacheFreshSeconds;
             SetStatus(cache_fresh ? I18n::T("选择任务开始复习")
                                   : I18n::T("正在刷新任务..."));
+            if (!cache_fresh) {
+                StartTasksWorker();
+            }
         } else {
-            BuildTaskList();
+            // 冷启动：先画占位，SD 缓存放后台读，不阻塞首帧。
+            ShowCenteredMessage(I18n::T("正在加载任务..."), false, true);
             SetStatus(I18n::T("正在加载任务..."));
-        }
-        if (!cache_fresh) {
-            StartTasksWorker();
+            StartTasksCacheLoadWorker();
         }
     } else {
         ESP_LOGI(TAG, "unload: english_screen");
         CancelChoiceFeedback();
         CancelAutoPronounce();
+        CancelReviewLoadTimeout();
+        ResetSubmitState();
+        s_task_open_generation.fetch_add(1, std::memory_order_acq_rel);
         s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
         s_pronounce_url.clear();
         PodcastPlayer::SetEventCallback(nullptr, nullptr);
         PodcastPlayer::Stop();
-        s_screen_active.store(false, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_screen_active.store(false, std::memory_order_release);
     }
 }

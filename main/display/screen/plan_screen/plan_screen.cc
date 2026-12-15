@@ -85,18 +85,24 @@ std::string s_voice_wav;
 uint32_t s_voice_start_ms = 0;
 std::atomic<bool> s_voice_stop{false};
 std::atomic<bool> s_voice_busy{false};
+std::atomic<uint32_t> s_voice_session{0};
 
 void StartVoiceRecord();
 void StopVoiceRecord();
 void StartVoiceRecognize();
 void SetVoiceUi();
+void StopVoiceTick();
+void ShutdownPlanState();
 std::vector<std::string> SplitPlanText(const std::string& text);
 
 Ui s_ui;
 lv_obj_t* s_return_screen = nullptr;
 std::vector<PlanTask> s_tasks;
 std::string s_period = "day";
-size_t s_edit_index = 0;
+// 编辑弹层绑定的是任务 id，不是下标：后台刷新替换 s_tasks 后仍能定位到同一条。
+std::string s_edit_id;
+// 刷新进行中又收到刷新/切周期请求时置位，当前请求结束后自动补拉最新周期。
+bool s_fetch_pending = false;
 std::atomic<bool> s_active{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<bool> s_busy{false};
@@ -268,17 +274,36 @@ void BuildList() {
 // ---------------------------------------------------------------------------
 // 编辑弹层（文字修改 / 完成 / 删除）
 // ---------------------------------------------------------------------------
+int FindTaskIndexById(const std::string& id) {
+    if (id.empty()) {
+        return -1;
+    }
+    for (size_t i = 0; i < s_tasks.size(); ++i) {
+        if (s_tasks[i].id == id) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 void RefreshEditText() {
-    if (s_edit_index >= s_tasks.size()) {
+    if (s_ui.edit_overlay == nullptr) {
+        return;
+    }
+    const int index = FindTaskIndexById(s_edit_id);
+    if (index < 0) {
+        // 刷新后这条任务已经不在列表里：关掉弹层并明确提示，别让学生改到别的任务。
+        CloseEditOverlay();
+        SetStatus(I18n::T("这条计划已经不存在，已关闭编辑"));
         return;
     }
     if (s_ui.edit_text != nullptr) {
-        lv_label_set_text(s_ui.edit_text, s_tasks[s_edit_index].text.c_str());
+        lv_label_set_text(s_ui.edit_text, s_tasks[index].text.c_str());
     }
     if (s_ui.edit_done_btn != nullptr) {
         SetButtonLabel(s_ui.edit_done_btn,
-                       s_tasks[s_edit_index].done ? I18n::T("取消完成")
-                                                  : I18n::T("标记完成"));
+                       s_tasks[index].done ? I18n::T("取消完成")
+                                           : I18n::T("标记完成"));
     }
 }
 
@@ -341,6 +366,7 @@ void BuildEditOverlay() {
 }
 
 void CloseEditOverlay() {
+    s_edit_id.clear();
     if (s_ui.edit_overlay != nullptr) {
         lv_obj_delete(s_ui.edit_overlay);
         s_ui.edit_overlay = nullptr;
@@ -388,9 +414,16 @@ void SubmitKeyboardInput() {
         SetStatus(I18n::T("没有输入内容"));
         return;
     }
-    if (s_keyboard_for_edit && s_edit_index < s_tasks.size()) {
-        StartUpdateText(s_tasks[s_edit_index].id, text);
+    if (s_keyboard_for_edit) {
+        const int index = FindTaskIndexById(s_edit_id);
+        if (index < 0) {
+            CloseEditOverlay();
+            SetStatus(I18n::T("这条计划已经不存在，已关闭编辑"));
+            return;
+        }
+        const std::string id = s_edit_id;
         CloseEditOverlay();
+        StartUpdateText(id, text);
         return;
     }
     StartAddTask(text);
@@ -556,10 +589,29 @@ void OnSayClicked(lv_event_t* /*event*/) {
 void OnCancelClicked(lv_event_t* /*event*/) {
     if (s_voice_phase == VoicePhase::Recording) {
         s_voice_stop.store(true, std::memory_order_release);
+        // 让还在跑的本轮录音结果失效（worker 看到 session 变化会尽快退出）。
+        s_voice_session.fetch_add(1, std::memory_order_acq_rel);
+        StopVoiceTick();
+        s_voice_phase = VoicePhase::Idle;
+        s_voice_wav.clear();
+        SetVoiceUi();
+        SetStatus(I18n::T("已取消这次录音"));
+        return;
+    }
+    if (s_voice_phase == VoicePhase::Recognizing) {
+        // 识别/上传中取消：中止上传并让旧回调失效。
+        PlanClient::CancelRequests();
+        s_voice_session.fetch_add(1, std::memory_order_acq_rel);
+        s_voice_busy.store(false, std::memory_order_release);
+        StopVoiceTick();
+        s_voice_phase = VoicePhase::Idle;
+        SetVoiceUi();
+        SetStatus(I18n::T("已取消这次识别"));
         return;
     }
     s_voice_wav.clear();
     s_voice_phase = VoicePhase::Idle;
+    StopVoiceTick();
     SetVoiceUi();
     SetStatus(I18n::T("已取消这次录音"));
 }
@@ -582,6 +634,8 @@ void OnReplayClicked(lv_event_t* /*event*/) {
 // ---------------------------------------------------------------------------
 struct FetchResult {
     uint32_t session = 0;
+    uint32_t cancel_token = 0;
+    std::string period;  // worker 用捕获的周期，不读全局 s_period
     bool ok = false;
     std::string error;
     std::vector<PlanTask> tasks;
@@ -593,35 +647,65 @@ void PostFetch(FetchResult* result) {
                 std::unique_ptr<FetchResult> resolved(
                     static_cast<FetchResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                        s_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
                     return;
                 }
                 s_busy.store(false, std::memory_order_release);
+                const bool pending = s_fetch_pending;
+                s_fetch_pending = false;
+                const bool period_changed = resolved->period != s_period;
                 if (!resolved->ok) {
+                    if (resolved->error == "已取消") {
+                        // 刷新被页内“取消识别”连带打断：补拉一次，避免列表停在旧数据。
+                        StartFetch();
+                        return;
+                    }
                     SetStatus(resolved->error.c_str());
+                    if (pending || period_changed) {
+                        StartFetch();
+                    }
+                    return;
+                }
+                if (period_changed) {
+                    // 周期已切换：这批旧周期的数据直接丢掉，拉新周期。
+                    StartFetch();
                     return;
                 }
                 s_tasks = std::move(resolved->tasks);
                 BuildList();
+                // 正在编辑时按 id 重映射；id 不存在会关闭弹层并提示。
+                RefreshEditText();
+                if (pending) {
+                    StartFetch();
+                }
             },
             result) != LV_RESULT_OK) {
-        s_busy.store(false, std::memory_order_release);
+        if (result->session == s_session.load(std::memory_order_relaxed)) {
+            s_busy.store(false, std::memory_order_release);
+        }
         delete result;
     }
 }
 
 void StartFetch() {
     if (s_busy.exchange(true)) {
+        // 已有请求在跑：记下 pending，等它结束后按最新周期补拉，不再直接丢弃。
+        s_fetch_pending = true;
         return;
     }
+    s_fetch_pending = false;
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
-    const std::string period = s_period;
+    context->cancel_token = PlanClient::BeginRequest();
+    context->period = s_period;
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<FetchResult*>(arg);
-                result->ok = PlanClient::Fetch(s_period, PlanClient::Today(),
-                                               result->tasks, result->error);
+                result->ok = PlanClient::Fetch(result->period,
+                                               PlanClient::Today(),
+                                               result->tasks, result->error,
+                                               result->cancel_token);
                 PostFetch(result);
                 vTaskDelete(nullptr);
             },
@@ -630,7 +714,6 @@ void StartFetch() {
         delete context;
         SetStatus(I18n::T("计划请求启动失败"));
     }
-    (void)period;
 }
 
 // ---------------------------------------------------------------------------
@@ -651,7 +734,8 @@ void PostOp(OpResult* result) {
                 std::unique_ptr<OpResult> resolved(
                     static_cast<OpResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                        s_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
                     return;
                 }
                 if (!resolved->ok) {
@@ -670,19 +754,21 @@ void StartUpdateText(const std::string& id, const std::string& text) {
     SetStatus(I18n::T("正在保存…"));
     struct UpdateArg {
         uint32_t session = 0;
+        uint32_t cancel_token = 0;
         std::string id;
         std::string text;
     };
     auto* arg = new UpdateArg{};
     arg->session = s_session.load(std::memory_order_relaxed);
+    arg->cancel_token = PlanClient::BeginRequest();
     arg->id = id;
     arg->text = text;
     if (xTaskCreate(
             [](void* raw) {
                 auto* update = static_cast<UpdateArg*>(raw);
                 std::string error;
-                const bool ok =
-                    PlanClient::UpdateText(update->id, update->text, error);
+                const bool ok = PlanClient::UpdateText(
+                    update->id, update->text, error, update->cancel_token);
                 auto* result = new OpResult{};
                 result->session = update->session;
                 result->ok = ok;
@@ -700,11 +786,13 @@ void StartUpdateText(const std::string& id, const std::string& text) {
 struct AddArg {
     uint32_t session = 0;
     std::string text;
+    uint32_t upload_token = 0;
 };
 
 struct AddManyArg {
     uint32_t session = 0;
     std::vector<std::string> texts;
+    uint32_t upload_token = 0;
 };
 
 void StartAddTasks(const std::vector<std::string>& texts) {
@@ -716,13 +804,15 @@ void StartAddTasks(const std::vector<std::string>& texts) {
     auto* arg = new AddManyArg{};
     arg->session = s_session.load(std::memory_order_relaxed);
     arg->texts = texts;
+    arg->upload_token = PlanClient::BeginRequest();
     if (xTaskCreate(
             [](void* raw) {
                 auto* add = static_cast<AddManyArg*>(raw);
                 auto* result = new OpResult{};
                 result->session = add->session;
                 result->is_add = true;
-                result->ok = PlanClient::AddTasks(add->texts, result->error);
+                result->ok = PlanClient::AddTasks(add->texts, result->error,
+                                                  add->upload_token);
                 delete add;
                 PostOp(result);
                 vTaskDelete(nullptr);
@@ -738,6 +828,7 @@ void StartAddTask(const std::string& text) {
     auto* arg = new AddArg{};
     arg->session = s_session.load(std::memory_order_relaxed);
     arg->text = text;
+    arg->upload_token = PlanClient::BeginRequest();
     if (xTaskCreate(
             [](void* raw) {
                 auto* add = static_cast<AddArg*>(raw);
@@ -745,7 +836,8 @@ void StartAddTask(const std::string& text) {
                 result->session = add->session;
                 result->is_add = true;
                 const std::vector<std::string> texts{add->text};
-                result->ok = PlanClient::AddTasks(texts, result->error);
+                result->ok = PlanClient::AddTasks(texts, result->error,
+                                                  add->upload_token);
                 delete add;
                 PostOp(result);
                 vTaskDelete(nullptr);
@@ -758,6 +850,7 @@ void StartAddTask(const std::string& text) {
 
 struct OpArg {
     uint32_t session = 0;
+    uint32_t cancel_token = 0;
     bool for_delete = false;
     bool desired_done = false;
     std::string id;
@@ -766,6 +859,7 @@ struct OpArg {
 void StartOp(const std::string& id, bool for_delete, bool desired_done) {
     auto* arg = new OpArg{};
     arg->session = s_session.load(std::memory_order_relaxed);
+    arg->cancel_token = PlanClient::BeginRequest();
     arg->for_delete = for_delete;
     arg->desired_done = desired_done;
     arg->id = id;
@@ -775,9 +869,10 @@ void StartOp(const std::string& id, bool for_delete, bool desired_done) {
                 std::string error;
                 bool ok = false;
                 if (op->for_delete) {
-                    ok = PlanClient::Remove(op->id, error);
+                    ok = PlanClient::Remove(op->id, error, op->cancel_token);
                 } else {
-                    ok = PlanClient::SetDone(op->id, op->desired_done, error);
+                    ok = PlanClient::SetDone(op->id, op->desired_done, error,
+                                             op->cancel_token);
                 }
                 auto* result = new OpResult{};
                 result->session = op->session;
@@ -798,12 +893,22 @@ void StartOp(const std::string& id, bool for_delete, bool desired_done) {
 // 事件
 // ---------------------------------------------------------------------------
 void OnCheckClicked(lv_event_t* event) {
-    size_t index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    int index = -1;
     if (s_ui.edit_overlay != nullptr) {
-        index = s_edit_index;
-    }
-    if (index >= s_tasks.size()) {
-        return;
+        // 弹层里的按钮不信任下标：按 s_edit_id 在最新 s_tasks 里重新定位。
+        index = FindTaskIndexById(s_edit_id);
+        if (index < 0) {
+            CloseEditOverlay();
+            SetStatus(I18n::T("这条计划已经不存在，已关闭编辑"));
+            return;
+        }
+    } else {
+        const size_t raw =
+            reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+        if (raw >= s_tasks.size()) {
+            return;
+        }
+        index = static_cast<int>(raw);
     }
     s_tasks[index].done = !s_tasks[index].done;
     const bool done = s_tasks[index].done;
@@ -814,15 +919,24 @@ void OnCheckClicked(lv_event_t* event) {
 }
 
 void OnDeleteClicked(lv_event_t* event) {
-    size_t index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+    int index = -1;
     if (s_ui.edit_overlay != nullptr) {
-        index = s_edit_index;
-    }
-    if (index >= s_tasks.size()) {
-        return;
+        index = FindTaskIndexById(s_edit_id);
+        if (index < 0) {
+            CloseEditOverlay();
+            SetStatus(I18n::T("这条计划已经不存在，已关闭编辑"));
+            return;
+        }
+    } else {
+        const size_t raw =
+            reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+        if (raw >= s_tasks.size()) {
+            return;
+        }
+        index = static_cast<int>(raw);
     }
     const std::string id = s_tasks[index].id;
-    s_tasks.erase(s_tasks.begin() + static_cast<long>(index));
+    s_tasks.erase(s_tasks.begin() + index);
     CloseEditOverlay();
     BuildList();
     SetStatus(I18n::T("已删除这条"));
@@ -835,7 +949,12 @@ void OnRowClicked(lv_event_t* event) {
     if (index >= s_tasks.size()) {
         return;
     }
-    s_edit_index = index;
+    const std::string id = s_tasks[index].id;
+    if (id.empty()) {
+        SetStatus(I18n::T("这条计划缺少编号，请刷新"));
+        return;
+    }
+    s_edit_id = id;
     BuildEditOverlay();
     RefreshEditText();
     SetEditStatus(I18n::T("点「文字修改」可以直接改这条"));
@@ -872,8 +991,7 @@ void OnWeekClicked(lv_event_t* /*event*/) {
 }
 
 void ReturnHome() {
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_active.store(false, std::memory_order_release);
+    ShutdownPlanState();
     lv_obj_t* old_screen = lv_screen_active();
     lv_obj_t* target = s_return_screen;
     s_return_screen = nullptr;
@@ -904,12 +1022,7 @@ void OnScreenUnloaded(lv_event_t* event) {
     if (target != s_ui.screen) {
         return;
     }
-    s_voice_stop.store(true, std::memory_order_release);
-    s_voice_phase = VoicePhase::Idle;
-    s_voice_wav.clear();
-    s_active.store(false, std::memory_order_release);
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_busy.store(false, std::memory_order_release);
+    ShutdownPlanState();
 }
 
 void OnScreenDeleted(lv_event_t* event) {
@@ -917,8 +1030,9 @@ void OnScreenDeleted(lv_event_t* event) {
     if (target != s_ui.screen) {
         return;
     }
-    s_active.store(false, std::memory_order_release);
-    s_session.fetch_add(1, std::memory_order_acq_rel);
+    ShutdownPlanState();
+    s_kb_value = nullptr;
+    s_kb_text.clear();
     s_ui = Ui{};
 }
 
@@ -999,6 +1113,31 @@ void SetVoiceUi() {
     }
 }
 
+void StopVoiceTick() {
+    if (s_ui.rec_tick != nullptr) {
+        lv_timer_delete(s_ui.rec_tick);
+        s_ui.rec_tick = nullptr;
+    }
+}
+
+// 离页/删除/取消统一收尾：停录音/识别计时器、作废在途的语音与网络回调、
+// 中止长上传并复位状态，保证重新进入页面时是干净的。
+void ShutdownPlanState() {
+    s_active.store(false, std::memory_order_release);
+    s_session.fetch_add(1, std::memory_order_acq_rel);
+    s_busy.store(false, std::memory_order_release);
+    s_fetch_pending = false;
+    s_edit_id.clear();
+    s_voice_stop.store(true, std::memory_order_release);
+    s_voice_session.fetch_add(1, std::memory_order_acq_rel);
+    StopVoiceTick();
+    s_voice_phase = VoicePhase::Idle;
+    s_voice_wav.clear();
+    s_voice_busy.store(false, std::memory_order_release);
+    // 让正在上传的语音拆条/新增尽快中止并释放上传闸门。
+    PlanClient::CancelRequests();
+}
+
 void OnVoiceTick(lv_timer_t* /*timer*/) {
     if (!s_active.load(std::memory_order_relaxed)) {
         return;
@@ -1015,23 +1154,47 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
     lv_label_set_text(s_ui.rec_time, buf);
     if (elapsed >= static_cast<uint32_t>(kVoiceMaxSeconds)) {
         s_voice_stop.store(true, std::memory_order_release);
+        StopVoiceTick();
     }
 }
 
-void PostVoiceLevel(int percent) {
+struct VoiceLevelResult {
+    uint32_t session = 0;
+    uint32_t voice_session = 0;
+    int percent = 0;
+};
+
+void PostVoiceLevel(int percent, uint32_t session, uint32_t voice_session) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    lv_async_call(
-        [](void* arg) {
-            const int value = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-            if (s_ui.level_bar != nullptr) {
-                lv_bar_set_value(s_ui.level_bar, value, LV_ANIM_OFF);
-            }
-        },
-        reinterpret_cast<void*>(static_cast<intptr_t>(percent)));
+    auto* context = new VoiceLevelResult{};
+    context->session = session;
+    context->voice_session = voice_session;
+    context->percent = percent;
+    if (lv_async_call(
+            [](void* data) {
+                std::unique_ptr<VoiceLevelResult> resolved(
+                    static_cast<VoiceLevelResult*>(data));
+                if (resolved->session !=
+                        s_session.load(std::memory_order_relaxed) ||
+                    resolved->voice_session !=
+                        s_voice_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (s_ui.level_bar != nullptr) {
+                    lv_bar_set_value(s_ui.level_bar, resolved->percent,
+                                     LV_ANIM_OFF);
+                }
+            },
+            context) != LV_RESULT_OK) {
+        delete context;
+    }
 }
 
 struct VoiceRecordResult {
+    uint32_t session = 0;
+    uint32_t voice_session = 0;
     bool ok = false;
     std::string error;
     std::string wav;
@@ -1043,6 +1206,15 @@ void PostVoiceRecord(VoiceRecordResult* result) {
             [](void* data) {
                 std::unique_ptr<VoiceRecordResult> resolved(
                     static_cast<VoiceRecordResult*>(data));
+                // 旧页面/已取消的录音结果直接丢弃，不污染当前 UI。
+                if (resolved->session !=
+                        s_session.load(std::memory_order_relaxed) ||
+                    resolved->voice_session !=
+                        s_voice_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                StopVoiceTick();
                 if (!resolved->ok) {
                     s_voice_phase = VoicePhase::Idle;
                     SetVoiceUi();
@@ -1059,21 +1231,36 @@ void PostVoiceRecord(VoiceRecordResult* result) {
                 SetStatus(buf);
             },
             result) != LV_RESULT_OK) {
+        if (result->session == s_session.load(std::memory_order_relaxed) &&
+            result->voice_session ==
+                s_voice_session.load(std::memory_order_relaxed) &&
+            s_active.load(std::memory_order_relaxed)) {
+            StopVoiceTick();
+            if (s_voice_phase == VoicePhase::Recording) {
+                s_voice_phase = VoicePhase::Idle;
+                SetVoiceUi();
+                SetStatus(I18n::T("录音失败，请重试"));
+            }
+        }
         delete result;
     }
 }
 
 void StartVoiceRecord() {
+    StopVoiceTick();
     s_voice_phase = VoicePhase::Recording;
     s_voice_start_ms = lv_tick_get();
     s_voice_stop.store(false, std::memory_order_release);
+    const uint32_t session = s_session.load(std::memory_order_relaxed);
+    const uint32_t voice_session =
+        s_voice_session.fetch_add(1, std::memory_order_acq_rel) + 1;
     SetVoiceUi();
     SetStatus(I18n::T("正在录音，说完点停止"));
-    if (s_ui.rec_tick == nullptr) {
-        s_ui.rec_tick = lv_timer_create(OnVoiceTick, 250, nullptr);
-    }
+    s_ui.rec_tick = lv_timer_create(OnVoiceTick, 250, nullptr);
 
     auto* context = new VoiceRecordResult{};
+    context->session = session;
+    context->voice_session = voice_session;
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<VoiceRecordResult*>(arg);
@@ -1100,7 +1287,9 @@ void StartVoiceRecord() {
                 frame.reserve(kVoiceFrameSamples);
                 const int64_t start_us = esp_timer_get_time();
                 while (!s_voice_stop.load(std::memory_order_acquire) &&
-                       s_active.load(std::memory_order_relaxed)) {
+                       s_active.load(std::memory_order_relaxed) &&
+                       s_voice_session.load(std::memory_order_acquire) ==
+                           result->voice_session) {
                     if (!as.ReadAudioData(frame, kVoiceSampleRate,
                                           kVoiceFrameSamples)) {
                         vTaskDelay(pdMS_TO_TICKS(5));
@@ -1128,7 +1317,8 @@ void StartVoiceRecord() {
                                               static_cast<double>(sum) /
                                               static_cast<double>(
                                                   frame.size())));
-                    PostVoiceLevel(rms / 300);
+                    PostVoiceLevel(rms / 300, result->session,
+                                   result->voice_session);
                 }
                 if (wake_was_running &&
                     Application::GetInstance().IsVoiceUiActive()) {
@@ -1157,6 +1347,7 @@ void StartVoiceRecord() {
             },
             "plan_record", 8192, context, 4, nullptr) != pdPASS) {
         delete context;
+        StopVoiceTick();
         s_voice_phase = VoicePhase::Idle;
         SetVoiceUi();
         SetStatus(I18n::T("录音启动失败"));
@@ -1216,6 +1407,10 @@ std::vector<std::string> SplitPlanText(const std::string& text) {
 }
 
 struct VoiceAsrResult {
+    uint32_t session = 0;
+    uint32_t voice_session = 0;
+    uint32_t upload_token = 0;
+    std::string period;  // worker 用发起识别时捕获的周期，不读全局 s_period
     bool ok = false;
     std::string error;
     std::string text;
@@ -1229,11 +1424,16 @@ void PostVoiceAsr(VoiceAsrResult* result) {
             [](void* data) {
                 std::unique_ptr<VoiceAsrResult> resolved(
                     static_cast<VoiceAsrResult*>(data));
-                s_voice_busy.store(false, std::memory_order_release);
-                if (s_ui.rec_tick != nullptr) {
-                    lv_timer_delete(s_ui.rec_tick);
-                    s_ui.rec_tick = nullptr;
+                // 旧页面/已取消/已被新一次识别取代的结果直接丢弃。
+                if (resolved->session !=
+                        s_session.load(std::memory_order_relaxed) ||
+                    resolved->voice_session !=
+                        s_voice_session.load(std::memory_order_relaxed) ||
+                    !s_active.load(std::memory_order_relaxed)) {
+                    return;
                 }
+                s_voice_busy.store(false, std::memory_order_release);
+                StopVoiceTick();
                 if (!resolved->ok) {
                     s_voice_phase = VoicePhase::Preview;
                     SetVoiceUi();
@@ -1244,9 +1444,17 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                 SetVoiceUi();
                 s_voice_wav.clear();
                 if (!resolved->tasks.empty()) {
+                    if (resolved->period != s_period) {
+                        // 识别期间学生切了今日/本周：这批结果属于旧周期，
+                        // 不直接覆盖列表，按当前周期重新拉一次。
+                        SetStatus(I18n::T("已记下计划"));
+                        StartFetch();
+                        return;
+                    }
                     // 后台已经落库，直接用返回的列表刷新，避免再查一次
                     s_tasks = resolved->tasks;
                     BuildList();
+                    RefreshEditText();
                     char buf[48];
                     std::snprintf(buf, sizeof(buf), "%s %u %s",
                                   I18n::T("已记下"),
@@ -1261,7 +1469,12 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                 }
             },
             result) != LV_RESULT_OK) {
-        s_voice_busy.store(false, std::memory_order_release);
+        if (result->session == s_session.load(std::memory_order_relaxed) &&
+            result->voice_session ==
+                s_voice_session.load(std::memory_order_relaxed)) {
+            s_voice_busy.store(false, std::memory_order_release);
+            StopVoiceTick();
+        }
         delete result;
     }
 }
@@ -1286,14 +1499,20 @@ void StartVoiceRecognize() {
     if (s_voice_busy.exchange(true)) {
         return;
     }
+    StopVoiceTick();
     s_voice_phase = VoicePhase::Recognizing;
     s_voice_start_ms = lv_tick_get();
+    const uint32_t session = s_session.load(std::memory_order_relaxed);
+    const uint32_t voice_session =
+        s_voice_session.fetch_add(1, std::memory_order_acq_rel) + 1;
     SetVoiceUi();
     SetStatus(I18n::T("正在识别…"));
-    if (s_ui.rec_tick == nullptr) {
-        s_ui.rec_tick = lv_timer_create(OnRecognizeTick, 500, nullptr);
-    }
+    s_ui.rec_tick = lv_timer_create(OnRecognizeTick, 500, nullptr);
     auto* context = new VoiceAsrResult{};
+    context->session = session;
+    context->voice_session = voice_session;
+    context->period = s_period;
+    context->upload_token = PlanClient::BeginRequest();
     context->wav = std::move(s_voice_wav);
     s_voice_wav.clear();
     if (xTaskCreate(
@@ -1302,9 +1521,10 @@ void StartVoiceRecognize() {
                 std::string error;
                 // 直接交给后台：ASR + 拆条 + 落库一次完成，返回当前周期列表
                 std::vector<PlanTask> tasks;
-                result->ok = PlanClient::Ingest(s_period, PlanClient::Today(),
-                                                std::move(result->wav),
-                                                tasks, error);
+                result->ok = PlanClient::Ingest(
+                    result->period, PlanClient::Today(),
+                    std::move(result->wav), tasks, error,
+                    result->upload_token);
                 result->error = error;
                 if (result->ok) {
                     result->tasks = tasks;
@@ -1316,6 +1536,7 @@ void StartVoiceRecognize() {
             "plan_asr", 8192, context, 4, nullptr) != pdPASS) {
         delete context;
         s_voice_busy.store(false, std::memory_order_release);
+        StopVoiceTick();
         s_voice_phase = VoicePhase::Idle;
         SetVoiceUi();
         SetStatus(I18n::T("识别启动失败"));
@@ -1442,6 +1663,8 @@ void PlanScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_active.store(true, std::memory_order_release);
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_busy.store(false, std::memory_order_release);
+        s_fetch_pending = false;
+        s_edit_id.clear();
         s_period = "day";
         if (s_ui.day_btn != nullptr) {
             lv_obj_set_style_bg_color(s_ui.day_btn,
@@ -1452,6 +1675,10 @@ void PlanScreen::LifecycleCallback(screen_lifecycle_event_t event) {
                                       lv_color_hex(0x1E2A45), LV_PART_MAIN);
         }
         // 先画缓存，再刷新
+        s_voice_stop.store(false, std::memory_order_release);
+        s_voice_busy.store(false, std::memory_order_release);
+        s_voice_session.fetch_add(1, std::memory_order_acq_rel);
+        StopVoiceTick();
         s_voice_phase = VoicePhase::Idle;
         s_voice_wav.clear();
         SetVoiceUi();
@@ -1459,8 +1686,6 @@ void PlanScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         StartFetch();
     } else {
         ESP_LOGI(TAG, "unload: plan_screen");
-        s_active.store(false, std::memory_order_release);
-        s_session.fetch_add(1, std::memory_order_acq_rel);
-        s_busy.store(false, std::memory_order_release);
+        ShutdownPlanState();
     }
 }

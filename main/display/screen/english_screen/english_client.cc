@@ -1,7 +1,6 @@
 #include "english_client.h"
 #include "utils/api_gate.h"
 
-#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -16,8 +15,6 @@
 #include "http.h"
 #include "settings.h"
 #include "system_info.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 namespace {
 
@@ -27,6 +24,9 @@ constexpr const char* kKeyDeviceToken = "device_token";
 constexpr const char* kRequiredApiBase = "https://www.yi-edu.com";
 constexpr const char* kReviewCacheDir = "/sdcard/system";
 constexpr int kHttpTimeoutMs = 6000;
+// 等全局 api_gate 的上限：长上传（如计划 120s 语音上传）持闸时，
+// 英语请求最多等这么久就回退“网络繁忙”，不再被无限期排队。
+constexpr int kApiGateWaitMs = 5000;
 
 std::mutex s_http_mutex;
 
@@ -89,7 +89,12 @@ bool HttpRequest(const char* method, const std::string& url,
         return false;
     }
     // 同一时刻只允许一条 TLS：播客/英语/宠物共享这把闸。
-    std::lock_guard<std::mutex> api_gate_lock(api_gate::Mutex());
+    // 限时等闸：避免被语音上传等长请求无限期阻塞。
+    api_gate::ScopedGate api_gate_lock;
+    if (!api_gate_lock.TryAcquire(kApiGateWaitMs)) {
+        error = "网络忙，请稍后再试";
+        return false;
+    }
     auto http = network->CreateHttp(0);
     if (http == nullptr) {
         error = "创建网络请求失败";
@@ -368,15 +373,20 @@ bool EnglishClient::IsReviewCacheFresh(const std::string& task_id,
            now - info.st_mtime <= max_age_seconds;
 }
 
-bool EnglishClient::SubmitResult(const std::string& task_id,
-                                 const std::string& word_id,
-                                 const std::string& result,
-                                 std::string& error) {
+EnglishSubmitOutcome EnglishClient::SubmitResult(const std::string& task_id,
+                                                 const std::string& word_id,
+                                                 const std::string& result,
+                                                 std::string& error,
+                                                 int* http_status) {
     error.clear();
+    if (http_status != nullptr) {
+        *http_status = 0;
+    }
     std::string api_base;
     std::string device_token;
     if (!LoadConfig(api_base, device_token, error)) {
-        return false;
+        // 设备未绑定等本地配置问题，重试也不会成功，按不可重试处理。
+        return EnglishSubmitOutcome::kClientError;
     }
 
     cJSON* payload = cJSON_CreateObject();
@@ -397,47 +407,30 @@ bool EnglishClient::SubmitResult(const std::string& task_id,
             const std::string legacy_path =
                 "/api/device/v1/english/tasks/" + UrlEncode(task_id) +
                 "/review/result";
+            int legacy_status = 0;
+            std::string legacy_error;
             if (HttpRequest("POST", api_base + legacy_path, device_token,
-                            content, body, status, error)) {
-                return true;
+                            content, body, legacy_status, legacy_error)) {
+                if (http_status != nullptr) {
+                    *http_status = legacy_status;
+                }
+                return EnglishSubmitOutcome::kOk;
             }
+            status = legacy_status;
+            error = legacy_error;
         }
-        ESP_LOGW(TAG, "submit result failed: %s", error.c_str());
-        return false;
+        if (http_status != nullptr) {
+            *http_status = status;
+        }
+        ESP_LOGW(TAG, "submit result failed (status=%d): %s", status,
+                 error.c_str());
+        if (status >= 400 && status < 500) {
+            return EnglishSubmitOutcome::kClientError;
+        }
+        return EnglishSubmitOutcome::kRetryable;
     }
-    return true;
-}
-
-void EnglishClient::PrefetchTasksAsync() {
-    static std::atomic<bool> started{false};
-    if (started.exchange(true, std::memory_order_acq_rel)) {
-        return;
+    if (http_status != nullptr) {
+        *http_status = status;
     }
-    xTaskCreate(
-        [](void* /*arg*/) {
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                vTaskDelay(pdMS_TO_TICKS(attempt == 0 ? 8000 : 12000));
-                std::string error;
-                const EnglishTaskList tasks = FetchTasks(error);
-                if (!error.empty() || tasks.empty()) {
-                    continue;
-                }
-                const char* tmp = "/sdcard/system/english_tasks.tmp";
-                FILE* file = std::fopen(tmp, "w");
-                if (file == nullptr) {
-                    continue;
-                }
-                for (const auto& task : tasks) {
-                    std::fprintf(file, "%s|%s|%s|%d|%d\n", task.id.c_str(),
-                                 task.task_date.c_str(), task.status.c_str(),
-                                 task.phrase_count,
-                                 task.can_review ? 1 : 0);
-                }
-                std::fclose(file);
-                std::rename(tmp, "/sdcard/system/english_tasks.txt");
-                break;
-            }
-            vTaskDelete(nullptr);
-        },
-        "english_prefetch", 8192, nullptr, 3, nullptr);
+    return EnglishSubmitOutcome::kOk;
 }

@@ -85,6 +85,8 @@ constexpr size_t kMaxTxChunks = 8;
 // 服务端漏发 / 长时间不发 response.done 时，客户端会永远停在“回答中”，
 // 只能按电源键才能继续。这里做兜底：最后一块音频之后静默太久，就当作本轮结束。
 constexpr uint32_t kTurnIdleTimeoutMs = 8000;
+// ws 长时间不可用（s_ws_ready 一直为 false）时退出采集循环，避免 worker 空转。
+constexpr uint32_t kWsNotReadyTimeoutMs = 5000;
 // ---- 配色（改这几行就能整页换肤）----
 // 只让 88px 的头部做渐变；列表区必须用纯色：整屏渐变会在每次滚动/流式
 // 刷字时重绘几十万像素，LVGL 任务抢 CPU，音频和字幕都会卡（真机验证过）。
@@ -137,6 +139,11 @@ std::atomic<int64_t> s_response_done_at_us{0};
 std::atomic<uint32_t> s_generation{0};
 std::atomic<uint32_t> s_last_done_response_id{0};
 std::atomic<bool> s_worker_running{false};
+// 每次 start_session 分配一个 worker token：旧 worker 收尾前校验自己是否仍是当前 worker。
+std::atomic<uint32_t> s_worker_token{0};
+// 每次 WS 连接分配唯一实例号，用于丢弃旧连接迟到的回调（尤其 OnDisconnected）。
+std::atomic<uint32_t> s_ws_instance_next{0};
+std::atomic<uint32_t> s_active_ws_instance{0};
 std::atomic<int> s_start_retries{0};
 std::atomic<uint32_t> s_last_text_seq{0};
 std::atomic<bool> s_end_after_playback{false};
@@ -188,6 +195,8 @@ lv_timer_t* s_placeholder_timer = nullptr;
 lv_obj_t* s_return_screen = nullptr;
 TaskHandle_t s_worker_task = nullptr;
 std::unique_ptr<WebSocket> s_ws;
+// s_ws 对应的连接实例号（受 s_ws_mutex 保护）。
+uint32_t s_ws_instance_id = 0;
 // Send 可能同步触发回调，回调里还会发控制帧，必须允许重入。
 std::recursive_mutex s_ws_mutex;
 lv_timer_t* s_start_retry_timer = nullptr;
@@ -213,6 +222,9 @@ std::deque<std::vector<int16_t>> s_tx_chunks;
 std::mutex s_tx_mutex;
 std::atomic<bool> s_tx_stop{true};
 std::atomic<bool> s_tx_running{false};
+// 每次连接创建一个发送任务：旧发送任务收尾前校验 token，避免往新会话的 ws
+// 继续发包或误清 s_tx_running。
+std::atomic<uint32_t> s_tx_token{0};
 std::atomic<uint32_t> s_tx_dropped{0};
 std::atomic<uint32_t> s_last_audio_ms{0};
 std::atomic<uint32_t> s_rstart_ms{0};
@@ -1142,10 +1154,20 @@ void queue_audio_output(const std::vector<int16_t>& output) {
 void close_websocket() {
     std::lock_guard<std::recursive_mutex> lock(s_ws_mutex);
     if (s_ws) {
+        // 主动关闭：先摘掉自己的实例号，避免这次 Close 触发的 OnDisconnected
+        // 被当成"网络掉线"再置 s_reconnect_requested；同时只清自己实例的 ready。
+        if (s_ws_instance_id != 0 &&
+            s_active_ws_instance.load(std::memory_order_acquire) ==
+                s_ws_instance_id) {
+            s_active_ws_instance.store(0, std::memory_order_release);
+            s_ws_ready.store(false, std::memory_order_release);
+        }
         s_ws->Close();
         s_ws.reset();
+        s_ws_instance_id = 0;
+    } else if (s_active_ws_instance.load(std::memory_order_acquire) == 0) {
+        s_ws_ready.store(false, std::memory_order_release);
     }
-    s_ws_ready.store(false, std::memory_order_release);
 }
 
 void start_session();
@@ -1167,9 +1189,12 @@ void queue_tx_frame(const int16_t* pcm, size_t samples) {
 }
 
 // 独立的 WS 发送任务：Send 再慢也只堵自己，不堵麦克风。
-void tx_task(void* /*arg*/) {
+void tx_task(void* arg) {
+    const uint32_t tx_token = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(arg));
     s_tx_running.store(true, std::memory_order_release);
-    while (!s_tx_stop.load(std::memory_order_acquire)) {
+    while (!s_tx_stop.load(std::memory_order_acquire) &&
+           tx_token == s_tx_token.load(std::memory_order_acquire)) {
         std::vector<int16_t> frame;
         {
             std::lock_guard<std::mutex> lock(s_tx_mutex);
@@ -1183,7 +1208,10 @@ void tx_task(void* /*arg*/) {
             continue;
         }
         std::lock_guard<std::recursive_mutex> lock(s_ws_mutex);
-        if (!s_ws || !s_ws->IsConnected()) break;
+        if (tx_token != s_tx_token.load(std::memory_order_acquire) ||
+            !s_ws || !s_ws->IsConnected()) {
+            break;
+        }
 #if ORAL_TRACE
         const int64_t t0 = esp_timer_get_time();
         const bool ok =
@@ -1203,8 +1231,11 @@ void tx_task(void* /*arg*/) {
         }
 #endif
     }
-    s_tx_stop.store(true, std::memory_order_release);
-    s_tx_running.store(false, std::memory_order_release);
+    // 只有仍是当前连接的发送任务时才复位全局标记；旧任务不能污染新会话。
+    if (tx_token == s_tx_token.load(std::memory_order_acquire)) {
+        s_tx_stop.store(true, std::memory_order_release);
+        s_tx_running.store(false, std::memory_order_release);
+    }
     DeleteCurrentPsramTask();
 }
 
@@ -1690,13 +1721,32 @@ bool connect_websocket(uint32_t session, std::string& error) {
         return false;
     }
     ws->SetReceiveBufferSize(32768);
-    ws->OnData([session](const char* data, size_t len, bool binary) {
-        if (!session_alive(session)) return;
+    // 每次连接分配唯一实例号：旧连接/旧会话迟到的回调不能动新连接的全局状态。
+    const uint32_t ws_instance =
+        s_ws_instance_next.fetch_add(1, std::memory_order_acq_rel) + 1;
+    s_ws_ready.store(false, std::memory_order_release);
+    s_active_ws_instance.store(ws_instance, std::memory_order_release);
+    ws->OnData([session, ws_instance](const char* data, size_t len, bool binary) {
+        if (!session_alive(session) ||
+            ws_instance !=
+                s_active_ws_instance.load(std::memory_order_acquire)) {
+            return;
+        }
         if (binary) handle_binary_audio(data, len, session);
         else handle_json(data, len, session);
     });
     s_ws_connected_ms.store(now_ms(), std::memory_order_release);
-    ws->OnDisconnected([]() {
+    ws->OnDisconnected([session, ws_instance]() {
+        // 只有仍是当前 session 的当前连接，断开才需要清 ready / 触发重连。
+        // 旧连接收尾时的迟到回调不能把新连接的 s_ws_ready 清掉或让它重连。
+        if (session != s_session.load(std::memory_order_acquire) ||
+            ws_instance !=
+                s_active_ws_instance.load(std::memory_order_acquire)) {
+            ESP_LOGI(TAG,
+                     "ignore stale ws disconnect (session=%u instance=%u)",
+                     (unsigned)session, (unsigned)ws_instance);
+            return;
+        }
         // 断线时间点很关键：连续说很久才断，通常是服务端（Edge Function
         // 有最大执行时长）主动断的，不是网络抖动。
         const uint32_t age =
@@ -1708,7 +1758,12 @@ bool connect_websocket(uint32_t session, std::string& error) {
             s_reconnect_requested.store(true, std::memory_order_release);
         }
     });
-    ws->OnError([session](int code) {
+    ws->OnError([session, ws_instance](int code) {
+        if (session != s_session.load(std::memory_order_acquire) ||
+            ws_instance !=
+                s_active_ws_instance.load(std::memory_order_acquire)) {
+            return;
+        }
         ESP_LOGW(TAG, "ws error code=%d", code);
         char message[128];
         std::snprintf(message, sizeof(message), "WebSocket 错误：%d", code);
@@ -1718,10 +1773,15 @@ bool connect_websocket(uint32_t session, std::string& error) {
         char message[128];
         std::snprintf(message, sizeof(message), "连接口语服务失败：%d", ws->GetLastError());
         error = message;
+        if (s_active_ws_instance.load(std::memory_order_acquire) ==
+            ws_instance) {
+            s_active_ws_instance.store(0, std::memory_order_release);
+        }
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(s_ws_mutex);
     s_ws = std::move(ws);
+    s_ws_instance_id = ws_instance;
     return true;
 }
 
@@ -1731,6 +1791,8 @@ void stream_microphone(uint32_t session) {
     std::vector<int16_t> frame;
     frame.reserve(kInputSamples * 2);
     TickType_t playback_idle_tick = 0;
+    // s_ws_ready 持续为 false 的起点：超时后退出采集循环，避免 worker 空转。
+    uint32_t ws_not_ready_since = 0;
 
     while (!s_stop_requested.load(std::memory_order_acquire) &&
            !s_reconnect_requested.load(std::memory_order_acquire) &&
@@ -1869,9 +1931,28 @@ void stream_microphone(uint32_t session) {
         }
         if (!s_ws_ready.load(std::memory_order_acquire) ||
             !s_mic_enabled.load(std::memory_order_acquire)) {
+            if (!s_ws_ready.load(std::memory_order_acquire)) {
+                const uint32_t now = now_ms();
+                if (ws_not_ready_since == 0) {
+                    ws_not_ready_since = now;
+                } else if (now - ws_not_ready_since >= kWsNotReadyTimeoutMs) {
+                    ESP_LOGW(TAG, "ws not ready for %u ms, exit stream loop",
+                             (unsigned)(now - ws_not_ready_since));
+                    // 非主动退出（道别/返回）时交给 worker 的重连分支处理。
+                    if (!s_user_exit.load(std::memory_order_acquire) &&
+                        session == s_session.load(std::memory_order_acquire)) {
+                        s_reconnect_requested.store(true,
+                                                    std::memory_order_release);
+                    }
+                    break;
+                }
+            } else {
+                ws_not_ready_since = 0;
+            }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        ws_not_ready_since = 0;
         if (!audio.ReadAudioData(frame, kInputSampleRate, kInputSamples)) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
@@ -1891,6 +1972,8 @@ void stream_microphone(uint32_t session) {
 
 void worker_task(void* /*arg*/) {
     const uint32_t session = s_session.load(std::memory_order_acquire);
+    const uint32_t worker_token =
+        s_worker_token.load(std::memory_order_acquire);
     auto& audio = Application::GetInstance().GetAudioService();
     WakeWordGuard wake_guard(audio);
     s_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -1910,6 +1993,9 @@ void worker_task(void* /*arg*/) {
         if (s_stop_requested.load(std::memory_order_acquire)) {
             break;
         }
+        // 每次建连都换发送 token：上一连接残留的发送任务立刻失效，
+        // 不会抢新连接的 s_ws 或新会话的音频帧。
+        s_tx_token.fetch_add(1, std::memory_order_acq_rel);
         post_ui(session, State::Connecting, "连接中…", BubbleRole::Assistant, nullptr);
         std::string error;
         if (!connect_websocket(session, error)) {
@@ -1923,11 +2009,14 @@ void worker_task(void* /*arg*/) {
         connect_failures = 0;
         send_ws_json("{\"type\":\"start\"}");
         for (int i = 0; i < 100 && session_alive(session) &&
-             !s_ws_ready.load(std::memory_order_acquire); ++i) {
+             !s_ws_ready.load(std::memory_order_acquire) &&
+             !s_reconnect_requested.load(std::memory_order_acquire); ++i) {
             vTaskDelay(pdMS_TO_TICKS(100));
         }
         if (!s_ws_ready.load(std::memory_order_acquire)) {
             close_websocket();
+            // 等待 ready 期间断线：清掉标记，交给下面的连接失败重试流程。
+            s_reconnect_requested.store(false, std::memory_order_release);
             if (++connect_failures >= 3) {
                 post_ui(session, State::Error, "等待口语服务就绪超时", BubbleRole::Assistant, nullptr);
                 break;
@@ -1940,10 +2029,19 @@ void worker_task(void* /*arg*/) {
         ESP_LOGI(TAG, "[T] ev=mic_on up=%u", now_ms());
 #endif
         clear_tx_queue();
+        const uint32_t tx_token =
+            s_tx_token.load(std::memory_order_acquire);
+        // token 已在建连前换新；这里放开 stop 并拉起本连接的发送任务。
         s_tx_stop.store(false, std::memory_order_release);
-        if (CreatePsramTask(tx_task, "oral_tx", 6144, nullptr, 5, nullptr) != pdPASS) {
+        if (CreatePsramTask(
+                tx_task, "oral_tx", 6144,
+                reinterpret_cast<void*>(static_cast<uintptr_t>(tx_token)), 5,
+                nullptr) != pdPASS) {
             // 建不起发送任务：退化为原来同步发，至少不丢音频。
             s_tx_stop.store(true, std::memory_order_release);
+            if (tx_token == s_tx_token.load(std::memory_order_acquire)) {
+                s_tx_running.store(false, std::memory_order_release);
+            }
             ESP_LOGE(TAG, "tx task create failed");
         }
         stream_microphone(session);
@@ -1955,7 +2053,10 @@ void worker_task(void* /*arg*/) {
         }
         clear_tx_queue();
         close_websocket();
-        if (s_reconnect_requested.load(std::memory_order_acquire)) {
+        // 只有本会话仍是当前会话时才重连；否则直接进入收尾，避免旧 worker
+        // 清理/重连影响刚创建的新会话。
+        if (s_reconnect_requested.load(std::memory_order_acquire) &&
+            session == s_session.load(std::memory_order_acquire)) {
             s_reconnect_requested.store(false, std::memory_order_release);
             stop_barge_in_detection();
             s_response_done_pending.store(false, std::memory_order_release);
@@ -1968,26 +2069,42 @@ void worker_task(void* /*arg*/) {
         }
         break;
     }
+    // 收尾：先校验自己是否仍是当前 worker/会话，再完成全部清理，最后才放开
+    // s_worker_running。否则新 worker 可能先起来，随后被旧 worker 关掉 ws、
+    // 清掉音频队列或改写新会话状态。
+    const bool still_current =
+        worker_token == s_worker_token.load(std::memory_order_acquire) &&
+        session == s_session.load(std::memory_order_acquire);
+    stop_barge_in_detection();
+    // ws 只有一个 worker 持有；即使会话已切换，也必须关掉自己这条连接。
+    close_websocket();
+    if (still_current) {
+        clear_audio_queue();
+        audio.ClearPlaybackQueue();
+        s_interrupt_requested.store(false, std::memory_order_release);
+        if (s_end_after_playback.exchange(false, std::memory_order_acq_rel)) {
+            // 说完“再见”不退出页面，也不继续收录音，停在等待唤醒状态。
+            s_waiting_wake.store(true, std::memory_order_release);
+            s_mic_enabled.store(false, std::memory_order_release);
+            s_state.store(State::Idle, std::memory_order_release);
+            lv_async_call(
+                [](void* arg) {
+                    const uint32_t expected_session = static_cast<uint32_t>(
+                        reinterpret_cast<uintptr_t>(arg));
+                    // 排队期间用户可能已点屏重开新会话，旧会话不能覆盖新状态。
+                    if (expected_session !=
+                        s_session.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (s_screen != nullptr && lv_screen_active() == s_screen) {
+                        set_status_visual(State::Idle, "等待唤醒…");
+                    }
+                },
+                reinterpret_cast<void*>(static_cast<uintptr_t>(session)));
+        }
+    }
     s_worker_task = nullptr;
     s_worker_running.store(false, std::memory_order_release);
-    stop_barge_in_detection();
-    clear_audio_queue();
-    audio.ClearPlaybackQueue();
-    close_websocket();
-    s_interrupt_requested.store(false, std::memory_order_release);
-    if (s_end_after_playback.exchange(false, std::memory_order_acq_rel)) {
-        // 说完“再见”不退出页面，也不继续收录音，停在等待唤醒状态。
-        s_waiting_wake.store(true, std::memory_order_release);
-        s_mic_enabled.store(false, std::memory_order_release);
-        s_state.store(State::Idle, std::memory_order_release);
-        lv_async_call(
-            [](void*) {
-                if (s_screen != nullptr && lv_screen_active() == s_screen) {
-                    set_status_visual(State::Idle, "等待唤醒…");
-                }
-            },
-            nullptr);
-    }
     DeleteCurrentPsramTask();
 }
 
@@ -2029,6 +2146,10 @@ void start_session() {
         return;
     }
     s_start_retries.store(0, std::memory_order_release);
+    // 道别后 worker 收尾会置 s_user_exit（防止 OnDisconnected 重连）；点屏重开
+    // 时必须清掉，否则新会话的断开回调会一直忽略重连请求。
+    s_user_exit.store(false, std::memory_order_release);
+    s_reconnect_requested.store(false, std::memory_order_release);
     s_waiting_wake.store(false, std::memory_order_release);
     s_greeted.store(false, std::memory_order_release);
     s_state.store(State::Connecting, std::memory_order_release);
@@ -2065,6 +2186,7 @@ void start_session() {
         s_resample_position = 0;
     }
     s_worker_running.store(true, std::memory_order_release);
+    s_worker_token.fetch_add(1, std::memory_order_acq_rel);
     // 这个任务里同时做 DNS 解析、TLS 握手和 WebSocket 升级，
     // 8KB 栈在弱网/证书链较长时余量太小，加到 12KB。
     if (CreatePsramTask(worker_task, "oral_ws", 12288, nullptr, 4, &s_worker_task) != pdPASS) {

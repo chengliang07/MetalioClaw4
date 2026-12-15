@@ -104,11 +104,23 @@ std::atomic<bool> s_active{false};
 std::atomic<bool> s_stop_recording{false};
 std::atomic<uint32_t> s_session{0};
 std::atomic<bool> s_fetch_busy{false};
+// 列表请求代号：重试/重复触发时递增，PostFetch 只接受最新一次请求的结果。
+std::atomic<uint32_t> s_fetch_gen{0};
 // 列表请求看门狗：卡住就把 busy 放开，别让页面一直停在「正在加载…」
 lv_timer_t* s_fetch_watch = nullptr;
 uint32_t s_fetch_start_ms = 0;
 std::atomic<bool> s_upload_busy{false};
-std::string s_phase_text;
+// 上传/批改阶段：worker 只写这个原子枚举，显示文案由 LVGL 线程生成，
+// 避免跨线程读写 std::string。
+enum class UploadStage : uint8_t { Idle, Uploading, Grading };
+std::atomic<UploadStage> s_upload_stage{UploadStage::Idle};
+// 后台上传/批改中的题目 id（仅 LVGL 线程访问）：返回列表时据此标记"批改中"。
+std::string s_upload_task_id;
+std::string s_bg_grading_id;
+// 列表最近一次加载失败、当前展示的是缓存/旧列表（仅 LVGL 线程访问）。
+bool s_list_offline = false;
+// 详情页打开期间到达的列表结果先挂起，回到列表再刷新，避免 s_current 指向漂移。
+bool s_list_refresh_pending = false;
 
 void BuildList();
 // 今天的任务排前面，其余按日期倒序（历史任务也要能看到）。
@@ -225,11 +237,14 @@ void OnPhaseTick(lv_timer_t* /*timer*/) {
     std::snprintf(buf, sizeof(buf), "%s %us", I18n::T("已等待"),
                   static_cast<unsigned>(elapsed));
     if (s_ui.status != nullptr) {
-        char line[64];
+        const char* stage_text = I18n::T("正在上传…");
+        if (s_upload_stage.load(std::memory_order_relaxed) ==
+            UploadStage::Grading) {
+            stage_text = I18n::T("老师正在批改（约 10-30 秒）…");
+        }
+        char line[96];
         std::snprintf(line, sizeof(line), "%s %s",
-                      s_phase_text.empty() ? I18n::T("正在上传…")
-                                           : s_phase_text.c_str(),
-                      buf);
+                      stage_text, buf);
         lv_label_set_text(s_ui.status, line);
     }
 }
@@ -260,6 +275,7 @@ void StopPhaseTick() {
         lv_timer_delete(s_ui.tick);
         s_ui.tick = nullptr;
     }
+    s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
 }
 
 void ApplyPhase(Phase phase) {
@@ -396,10 +412,14 @@ void BuildList() {
         char meta[96];
         const char* date_text =
             task.date.empty() ? I18n::T("今天") : task.date.c_str();
+        // 后台上传/批改中的题目即使本地 status 还没更新，也显示"批改中"。
+        const bool grading_now =
+            task.status == "grading" ||
+            (!s_bg_grading_id.empty() && task.id == s_bg_grading_id);
         const char* state_text = I18n::T("待讲题");
         if (task.status == "done") {
             state_text = I18n::T("已批改");
-        } else if (task.status == "grading") {
+        } else if (grading_now) {
             state_text = I18n::T("批改中");
         }
         std::snprintf(meta, sizeof(meta), "%s · %s · %d/%d", date_text,
@@ -413,8 +433,7 @@ void BuildList() {
             meta_label,
             lv_color_hex(task.status == "done"
                              ? kColorDone
-                             : (task.status == "grading" ? kColorAccent
-                                                         : kColorSubtle)),
+                             : (grading_now ? kColorAccent : kColorSubtle)),
             LV_PART_MAIN);
         lv_obj_remove_flag(meta_label, LV_OBJ_FLAG_CLICKABLE);
     }
@@ -495,8 +514,20 @@ void ShowDetail(size_t index) {
 }
 
 void ShowList() {
+    s_stop_recording.store(true, std::memory_order_release);
+    // 返回列表/取消录音时把阶段计时器停掉，避免后台定时器继续改隐藏详情页。
+    StopPhaseTick();
+    SetRecTimeText("");
     s_wav.clear();
     s_phase = Phase::List;
+    // 后台上传/批改还没结束就返回列表：把对应题目标成"批改中"并提示，
+    // 结果回来后会按题目 id 更新列表（见 PostUpload）。
+    const bool bg_grading =
+        s_upload_busy.load(std::memory_order_relaxed) &&
+        !s_upload_task_id.empty();
+    if (bg_grading) {
+        s_bg_grading_id = s_upload_task_id;
+    }
     if (s_ui.detail_page != nullptr) {
         lv_obj_add_flag(s_ui.detail_page, LV_OBJ_FLAG_HIDDEN);
     }
@@ -504,6 +535,15 @@ void ShowList() {
         lv_obj_remove_flag(s_ui.list_page, LV_OBJ_FLAG_HIDDEN);
     }
     BuildList();
+    if (bg_grading) {
+        SetListStatus(I18n::T("后台批改中，完成后会更新列表"));
+    }
+    // 详情页期间被挂起的刷新请求，回到列表后补发。
+    if (s_list_refresh_pending &&
+        !s_fetch_busy.load(std::memory_order_relaxed)) {
+        s_list_refresh_pending = false;
+        StartFetch();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +551,7 @@ void ShowList() {
 // ---------------------------------------------------------------------------
 struct FetchResult {
     uint32_t session = 0;
+    uint32_t generation = 0;
     bool ok = false;
     std::string error;
     std::vector<MathTask> tasks;
@@ -522,14 +563,45 @@ void PostFetch(FetchResult* result) {
                 std::unique_ptr<FetchResult> resolved(
                     static_cast<FetchResult*>(data));
                 if (resolved->session !=
-                    s_session.load(std::memory_order_relaxed)) {
+                        s_session.load(std::memory_order_relaxed) ||
+                    resolved->generation !=
+                        s_fetch_gen.load(std::memory_order_relaxed)) {
                     return;
                 }
                 s_fetch_busy.store(false, std::memory_order_release);
                 if (!resolved->ok) {
-                    SetListStatus(resolved->error.c_str());
+                    // 失败保留旧列表；内存列表为空时用 Fetch 回填的缓存兜底。
+                    if (s_tasks.empty() && !resolved->tasks.empty()) {
+                        s_tasks = std::move(resolved->tasks);
+                        SortTasks();
+                        BuildList();
+                    }
+                    s_list_offline = !s_tasks.empty();
+                    // 未绑定/未授权不是网络抖动，直接显示原因（列表照旧保留）。
+                    const bool account_issue =
+                        resolved->error.find("未绑定") != std::string::npos ||
+                        resolved->error.find("未授权") != std::string::npos;
+                    if (account_issue) {
+                        SetListStatus(resolved->error.c_str());
+                    } else if (s_list_offline) {
+                        SetListStatus(
+                            I18n::T("离线缓存 · 网络异常，点刷新重试"));
+                    } else {
+                        SetListStatus(I18n::T("网络异常，点刷新重试"));
+                    }
+                    ESP_LOGW(TAG, "fetch failed: %s (tasks=%u)",
+                             resolved->error.c_str(),
+                             static_cast<unsigned>(s_tasks.size()));
                     return;
                 }
+                // 详情页开着时不能整表替换 s_tasks（s_current 会指到别的题），
+                // 先挂起，回到列表再刷新。
+                if (s_phase != Phase::List) {
+                    s_list_refresh_pending = true;
+                    return;
+                }
+                s_list_refresh_pending = false;
+                s_list_offline = false;
                 s_tasks = std::move(resolved->tasks);
                 SortTasks();
                 BuildList();
@@ -581,6 +653,11 @@ void PostHistory(HistoryResult* result) {
                 if (!resolved->ok || resolved->tasks.empty()) {
                     return;
                 }
+                // 用户已经进了详情：不替换列表，避免 s_current 指向漂移。
+                if (s_phase != Phase::List) {
+                    return;
+                }
+                s_list_offline = false;
                 s_tasks = std::move(resolved->tasks);
                 SortTasks();
                 BuildList();
@@ -623,9 +700,13 @@ void StartFetch() {
     s_fetch_start_ms = lv_tick_get();
     if (s_tasks.empty()) {
         SetListStatus(I18n::T("正在加载…"));
+    } else if (s_phase == Phase::List) {
+        SetListStatus(I18n::T("正在刷新…"));
     }
     auto* context = new FetchResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->generation =
+        s_fetch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<FetchResult*>(arg);
@@ -646,6 +727,8 @@ void StartFetch() {
 // ---------------------------------------------------------------------------
 struct RecordResult {
     uint32_t session = 0;
+    size_t index = 0;
+    std::string id;
     bool ok = false;
     std::string error;
     std::string wav;
@@ -693,6 +776,14 @@ void PostRecord(RecordResult* result) {
                     s_session.load(std::memory_order_relaxed)) {
                     return;
                 }
+                // 已返回列表 / 切到别的题 / 重新进了详情：旧录音结果丢弃，
+                // 不要套到当前题上。
+                if (s_phase != Phase::Recording ||
+                    resolved->index != s_current ||
+                    s_current >= s_tasks.size() ||
+                    s_tasks[s_current].id != resolved->id) {
+                    return;
+                }
                 if (!resolved->ok) {
                     ApplyPhase(Phase::Detail);
                     SetStatus(resolved->error.c_str());
@@ -721,6 +812,8 @@ void StartRecording() {
 
     auto* context = new RecordResult{};
     context->session = s_session.load(std::memory_order_relaxed);
+    context->index = s_current;
+    context->id = s_tasks[s_current].id;
 
     if (xTaskCreate(
             [](void* arg) {
@@ -751,7 +844,9 @@ void StartRecording() {
                 frame.reserve(kSamplesPerFrame);
                 const int64_t start_us = esp_timer_get_time();
                 while (!s_stop_recording.load(std::memory_order_acquire) &&
-                       s_active.load(std::memory_order_relaxed)) {
+                       s_active.load(std::memory_order_relaxed) &&
+                       s_session.load(std::memory_order_relaxed) ==
+                           result->session) {
                     if (!as.ReadAudioData(frame, kSampleRate,
                                           kSamplesPerFrame)) {
                         vTaskDelay(pdMS_TO_TICKS(5));
@@ -859,23 +954,61 @@ void PostUpload(UploadResult* result) {
                     return;
                 }
                 s_upload_busy.store(false, std::memory_order_release);
+                s_upload_task_id.clear();
+                s_bg_grading_id.clear();
                 StopPhaseTick();
                 SetRecTimeText("");
-                if (resolved->index >= s_tasks.size()) {
-                    return;
-                }
-                if (!resolved->ok) {
-                    // 上传失败：录音留着，学生可以直接再点一次上传。
-                    if (!resolved->wav.empty()) {
-                        s_wav = resolved->wav;
+
+                // 先按 id 在最新列表里定位题目：列表可能已被历史刷新替换/重排，
+                // 不能直接拿发起上传时的下标去套当前题。
+                size_t idx = s_tasks.size();
+                for (size_t i = 0; i < s_tasks.size(); ++i) {
+                    if (!resolved->id.empty() &&
+                        s_tasks[i].id == resolved->id) {
+                        idx = i;
+                        break;
                     }
-                    ApplyPhase(Phase::Preview);
-                    SetStatus(resolved->error.c_str());
-                    SetRecTimeText(resolved->error.c_str());
+                }
+                const bool on_detail = s_phase != Phase::List;
+                // 只有当前详情页仍停在发起上传的那道题（id + 下标都匹配）时，
+                // 才允许更新详情与阶段；否则只更新 s_tasks。
+                const bool same_task =
+                    idx < s_tasks.size() && idx == resolved->index &&
+                    idx == s_current && s_tasks[idx].id == resolved->id;
+
+                if (!resolved->ok) {
+                    if (same_task && on_detail) {
+                        if (s_phase == Phase::Recording) {
+                            return;  // 正在重录，别打断当前阶段
+                        }
+                        // 上传失败：录音留着，学生可以直接再点一次上传。
+                        if (!resolved->wav.empty()) {
+                            s_wav = resolved->wav;
+                        }
+                        ApplyPhase(Phase::Preview);
+                        SetStatus(resolved->error.c_str());
+                        SetRecTimeText(resolved->error.c_str());
+                    } else if (!on_detail) {
+                        BuildList();
+                        SetListStatus(I18n::T("上一题上传失败，点刷新重试"));
+                    } else if (s_phase != Phase::Recording &&
+                               s_phase != Phase::Preview) {
+                        SetStatus(I18n::T("上一题上传失败"));
+                    }
                     return;
                 }
-                if (resolved->index < s_tasks.size()) {
-                    MathTask& task = s_tasks[resolved->index];
+
+                if (idx >= s_tasks.size()) {
+                    // 题目已不在列表（老师撤回等），不套用到任何当前题。
+                    if (on_detail) {
+                        SetStatus(I18n::T("上一题已批改完成"));
+                    } else {
+                        SetListStatus(I18n::T("上一题已批改完成"));
+                    }
+                    return;
+                }
+                {
+                    MathTask& task = s_tasks[idx];
                     const std::string keep_id = task.id;
                     const std::string keep_title = task.title;
                     const std::string keep_problem = task.problem;
@@ -894,19 +1027,38 @@ void PostUpload(UploadResult* result) {
                         task.date = keep_date;
                     }
                 }
-                RefreshDetail();
-                ApplyPhase(Phase::Done);
-                const MathTask& updated = s_tasks[resolved->index];
-                if (!updated.feedback.empty()) {
-                    SetStatus(I18n::T("批改完成，看看老师的建议"));
-                } else if (updated.status == "grading") {
-                    SetStatus(I18n::T("已上传，批改中，稍后再看"));
-                } else {
-                    SetStatus(I18n::T("已上传，等老师批改"));
+
+                if (same_task && on_detail &&
+                    s_phase != Phase::Recording && s_phase != Phase::Preview) {
+                    RefreshDetail();
+                    ApplyPhase(Phase::Done);
+                    const MathTask& updated = s_tasks[idx];
+                    if (!updated.feedback.empty()) {
+                        SetStatus(I18n::T("批改完成，看看老师的建议"));
+                    } else if (updated.status == "grading") {
+                        SetStatus(I18n::T("已上传，批改中，稍后再看"));
+                    } else {
+                        SetStatus(I18n::T("已上传，等老师批改"));
+                    }
+                    return;
+                }
+
+                // 结果不属于当前正在看的题：只更新列表数据，不套用详情/阶段。
+                if (!on_detail) {
+                    BuildList();
+                    SetListStatus(I18n::T("上一题已批改完成"));
+                } else if (same_task) {
+                    // 同一题正在重录/重传：刷新已落库的数据，不打断当前阶段。
+                    RefreshDetailText();
+                } else if (s_phase != Phase::Recording &&
+                           s_phase != Phase::Preview) {
+                    SetStatus(I18n::T("上一题已批改完成"));
                 }
             },
             result) != LV_RESULT_OK) {
         s_upload_busy.store(false, std::memory_order_release);
+        s_upload_task_id.clear();
+        s_bg_grading_id.clear();
         delete result;
     }
 }
@@ -919,21 +1071,22 @@ void StartUpload() {
     if (s_upload_busy.exchange(true)) {
         return;
     }
+    s_upload_task_id = s_tasks[s_current].id;
+    s_upload_stage.store(UploadStage::Uploading, std::memory_order_release);
     ApplyPhase(Phase::Grading);
-    s_phase_text = I18n::T("正在上传录音…");
-    SetStatus(s_phase_text.c_str());
+    SetStatus(I18n::T("正在上传录音…"));
 
     auto* context = new UploadResult{};
     context->session = s_session.load(std::memory_order_relaxed);
     context->index = s_current;
-    context->id = s_tasks[s_current].id;
+    context->id = s_upload_task_id;
     context->wav = std::move(s_wav);
     context->task = s_tasks[s_current];
 
     if (xTaskCreate(
             [](void* arg) {
                 auto* result = static_cast<UploadResult*>(arg);
-                s_phase_text = I18n::T("正在上传录音…");
+                // 阶段只写原子枚举，文案由 LVGL 线程生成（worker 不碰 UI 字符串）。
                 // 传副本：失败时把原始录音还给页面重传。
                 if (!MathClient::UploadAttempt(result->id, result->wav,
                                                result->task, result->error)) {
@@ -941,14 +1094,24 @@ void StartUpload() {
                     vTaskDelete(nullptr);
                     return;
                 }
-                s_phase_text = I18n::T("老师正在批改（约 10-30 秒）…");
+                // 页面已卸载/重进（session 变了）时不要写全局阶段，避免旧 worker
+                // 把新页面的"正在上传"误标成"正在批改"。
+                if (s_session.load(std::memory_order_relaxed) ==
+                    result->session) {
+                    s_upload_stage.store(UploadStage::Grading,
+                                         std::memory_order_release);
+                }
                 // 上传成功后轮询批改结果，最多等 90 秒。
                 const int64_t start_us = esp_timer_get_time();
                 while (s_active.load(std::memory_order_relaxed) &&
+                       s_session.load(std::memory_order_relaxed) ==
+                           result->session &&
                        (esp_timer_get_time() - start_us) / 1000 <
                            kGradingTimeoutMs) {
                     vTaskDelay(pdMS_TO_TICKS(kGradingPollMs));
-                    if (!s_active.load(std::memory_order_relaxed)) {
+                    if (!s_active.load(std::memory_order_relaxed) ||
+                        s_session.load(std::memory_order_relaxed) !=
+                            result->session) {
                         break;
                     }
                     MathTask latest = result->task;
@@ -968,6 +1131,10 @@ void StartUpload() {
             },
             "math_upload", 8192, context, 4, nullptr) != pdPASS) {
         s_upload_busy.store(false, std::memory_order_release);
+        s_upload_task_id.clear();
+        s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
+        // 任务没起来：把录音还给页面，别丢掉刚录好的内容。
+        s_wav = std::move(context->wav);
         delete context;
         ApplyPhase(Phase::Preview);
         SetStatus(I18n::T("上传启动失败"));
@@ -1026,6 +1193,7 @@ void OnBackClicked(lv_event_t* /*event*/) {
         ShowList();
         return;
     }
+    StopPhaseTick();
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_active.store(false, std::memory_order_release);
     lv_obj_t* old_screen = lv_screen_active();
@@ -1055,6 +1223,15 @@ void OnScreenUnloaded(lv_event_t* event) {
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_fetch_busy.store(false, std::memory_order_release);
     s_upload_busy.store(false, std::memory_order_release);
+    StopPhaseTick();
+    s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
+    s_upload_task_id.clear();
+    s_bg_grading_id.clear();
+    s_list_refresh_pending = false;
+    if (s_fetch_watch != nullptr) {
+        lv_timer_delete(s_fetch_watch);
+        s_fetch_watch = nullptr;
+    }
 }
 
 void OnScreenDeleted(lv_event_t* event) {
@@ -1062,8 +1239,18 @@ void OnScreenDeleted(lv_event_t* event) {
     if (target != s_ui.screen) {
         return;
     }
+    s_stop_recording.store(true, std::memory_order_release);
     s_active.store(false, std::memory_order_release);
     s_session.fetch_add(1, std::memory_order_acq_rel);
+    StopPhaseTick();
+    s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
+    s_upload_task_id.clear();
+    s_bg_grading_id.clear();
+    s_list_refresh_pending = false;
+    if (s_fetch_watch != nullptr) {
+        lv_timer_delete(s_fetch_watch);
+        s_fetch_watch = nullptr;
+    }
     s_wav.clear();
     s_ui = Ui{};
 }
@@ -1274,6 +1461,11 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_fetch_busy.store(false, std::memory_order_release);
         s_upload_busy.store(false, std::memory_order_release);
+        s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
+        s_upload_task_id.clear();
+        s_bg_grading_id.clear();
+        s_list_offline = false;
+        s_list_refresh_pending = false;
         ESP_LOGI(TAG, "load: building list");
         // 先用上一次的缓存列表秒出页面，再异步刷新。
         SortTasks();
@@ -1290,6 +1482,12 @@ void MathScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_fetch_busy.store(false, std::memory_order_release);
         s_upload_busy.store(false, std::memory_order_release);
+        // 阶段计时器必须随页面卸载一起停掉，否则 timer 会继续访问已隐藏/已删除的 UI。
+        StopPhaseTick();
+        s_upload_stage.store(UploadStage::Idle, std::memory_order_release);
+        s_upload_task_id.clear();
+        s_bg_grading_id.clear();
+        s_list_refresh_pending = false;
         if (s_fetch_watch != nullptr) {
             lv_timer_delete(s_fetch_watch);
             s_fetch_watch = nullptr;

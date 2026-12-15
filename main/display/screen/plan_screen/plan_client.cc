@@ -1,5 +1,6 @@
 #include "plan_client.h"
 
+#include <atomic>
 #include <ctime>
 #include <mutex>
 #include <string>
@@ -9,6 +10,9 @@
 #include "board.h"
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "http.h"
 #include "settings.h"
 #include "system_info.h"
@@ -21,8 +25,96 @@ constexpr const char* kKeyDeviceToken = "device_token";
 constexpr const char* kApiBase = "https://www.yi-edu.com";
 constexpr int kHttpTimeoutMs = 20000;
 constexpr int kUploadTimeoutMs = 120000;
+// 长上传等待响应时按小片轮询，便于用户取消/离页后尽快退出。
+constexpr int kUploadPollMs = 1000;
+// 普通请求等待全局 HTTP 闸门的上限（原实现无限等待，可能被别的长请求拖死）。
+constexpr int kGateWaitMs = 10000;
+// 上传等待 plan 内部在途请求/上一条上传收尾的上限（期间可被取消打断）。
+constexpr int kUploadGateWaitMs = 15000;
 
 std::mutex s_http_mutex;
+// 计划自己的上传闸门：长上传不再占用全局 api_gate，避免其他页面 HTTP 被 120s 阻塞。
+std::mutex s_upload_mutex;
+std::atomic<uint32_t> s_upload_seq{0};
+std::atomic<uint32_t> s_upload_cancel_epoch{0};
+
+int64_t NowMs() {
+    return esp_timer_get_time() / 1000;
+}
+
+// token == 0 表示不可取消（供 MCP 等外部调用方使用）。
+bool IsCancelled(uint32_t token) {
+    return token != 0 &&
+           s_upload_cancel_epoch.load(std::memory_order_acquire) >= token;
+}
+
+struct GateGuard {
+    bool hold_shared = false;
+    bool hold_upload = false;
+    ~GateGuard() {
+        if (hold_upload) {
+            s_upload_mutex.unlock();
+        }
+        if (hold_shared) {
+            api_gate::Mutex().unlock();
+        }
+    }
+};
+
+// 带超时/可取消的闸门获取：
+//   - 上传：用计划自己的上传锁，try_lock 轮询，可被 CancelRequests 打断；
+//   - 普通请求：用全局 api_gate，最多等 kGateWaitMs，拿不到直接报“网络忙”。
+bool AcquireGate(bool upload, uint32_t token, GateGuard& guard,
+                 std::string& error) {
+    std::mutex* mutex = upload ? &s_upload_mutex : &api_gate::Mutex();
+    const int64_t deadline = NowMs() + (upload ? kUploadGateWaitMs : kGateWaitMs);
+    while (!mutex->try_lock()) {
+        if (IsCancelled(token)) {
+            error = "已取消";
+            return false;
+        }
+        if (NowMs() >= deadline) {
+            error = upload ? "计划正在同步，请稍后再试"
+                           : "网络忙，请稍后再试";
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (IsCancelled(token)) {
+        mutex->unlock();
+        error = "已取消";
+        return false;
+    }
+    if (upload) {
+        guard.hold_upload = true;
+    } else {
+        guard.hold_shared = true;
+    }
+    return true;
+}
+
+// 带超时/可取消地拿一把普通互斥锁（用于 plan 内部请求串行锁）。
+bool AcquireMutex(std::unique_lock<std::mutex>& lock, int wait_ms,
+                  uint32_t token, const char* busy_error, std::string& error) {
+    const int64_t deadline = NowMs() + wait_ms;
+    while (!lock.try_lock()) {
+        if (IsCancelled(token)) {
+            error = "已取消";
+            return false;
+        }
+        if (NowMs() >= deadline) {
+            error = busy_error;
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (IsCancelled(token)) {
+        lock.unlock();
+        error = "已取消";
+        return false;
+    }
+    return true;
+}
 
 std::string FriendlyError(const char* code, int status) {
     const std::string value = code != nullptr ? code : "";
@@ -98,14 +190,25 @@ std::string UrlEncode(const std::string& raw) {
 bool HttpRequest(const char* method, const std::string& path,
                  const std::string& token, const char* content_type,
                  std::string content, std::string& body, int& status,
-                 std::string& error, int timeout_ms = kHttpTimeoutMs) {
-    std::lock_guard<std::mutex> lock(s_http_mutex);
+                 std::string& error, int timeout_ms = kHttpTimeoutMs,
+                 bool upload = false, uint32_t cancel_token = 0) {
+    std::unique_lock<std::mutex> lock(s_http_mutex, std::defer_lock);
+    if (!AcquireMutex(lock, upload ? kUploadGateWaitMs : kGateWaitMs,
+                      cancel_token,
+                      upload ? "计划正在同步，请稍后再试"
+                             : "网络忙，请稍后再试",
+                      error)) {
+        return false;
+    }
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         error = "网络未连接";
         return false;
     }
-    std::lock_guard<std::mutex> gate(api_gate::Mutex());
+    GateGuard gate;
+    if (!AcquireGate(upload, cancel_token, gate, error)) {
+        return false;
+    }
     auto http = network->CreateHttp(0);
     if (http == nullptr) {
         error = "创建网络请求失败";
@@ -113,7 +216,10 @@ bool HttpRequest(const char* method, const std::string& path,
     }
 
     const std::string url = std::string(kApiBase) + path;
-    http->SetTimeout(timeout_ms);
+    // 带取消 token 的请求（含长上传）用小片超时轮询响应，便于尽快取消；
+    // 不传 token 的普通请求保持原来的整段超时与阻塞读。
+    const bool polled = upload || cancel_token != 0;
+    http->SetTimeout(polled ? kUploadPollMs : timeout_ms);
     http->SetHeader("Accept", "application/json");
     http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
     http->SetHeader("Connection", "close");
@@ -124,30 +230,98 @@ bool HttpRequest(const char* method, const std::string& path,
     if (!content.empty()) {
         http->SetContent(std::move(content));
     }
+    if (IsCancelled(cancel_token)) {
+        error = "已取消";
+        return false;
+    }
+    const int64_t deadline_ms = NowMs() + timeout_ms;
     if (!http->Open(method, url)) {
-        error = "连接计划服务失败";
+        error = IsCancelled(cancel_token) ? "已取消" : "连接计划服务失败";
         return false;
     }
 
-    status = http->GetStatusCode();
-    body.clear();
-    char chunk[2048];
-    while (true) {
-        const int read = http->Read(chunk, sizeof(chunk));
-        if (read < 0) {
-            http->Close();
-            error = "读取计划服务响应失败";
-            return false;
+    const char* timeout_error =
+        upload ? "上传超时，请稍后再试" : "请求超时，请稍后再试";
+    if (polled) {
+        // 响应头 + 响应体均按 kUploadPollMs 分片等待，每片之间检查取消与总超时。
+        // 说明：Open()（建连+TLS+发送）本身不可中断，但之后的长等待可尽快退出。
+        status = -1;
+        for (;;) {
+            if (IsCancelled(cancel_token)) {
+                http->Close();
+                error = "已取消";
+                return false;
+            }
+            if (NowMs() >= deadline_ms) {
+                http->Close();
+                error = timeout_error;
+                return false;
+            }
+            const int64_t started = NowMs();
+            status = http->GetStatusCode();
+            if (status >= 0) {
+                break;
+            }
+            // 没等满一个轮询片就返回 -1，说明不是超时而是连接/解析错误。
+            if (NowMs() - started < kUploadPollMs / 2) {
+                http->Close();
+                error = "读取计划服务响应失败";
+                return false;
+            }
         }
-        if (read == 0) {
-            break;
+        body.clear();
+        char chunk[2048];
+        for (;;) {
+            if (IsCancelled(cancel_token)) {
+                http->Close();
+                error = "已取消";
+                return false;
+            }
+            if (NowMs() >= deadline_ms) {
+                http->Close();
+                error = timeout_error;
+                return false;
+            }
+            const int64_t started = NowMs();
+            const int read = http->Read(chunk, sizeof(chunk));
+            if (read > 0) {
+                body.append(chunk, static_cast<size_t>(read));
+                if (body.size() > 256 * 1024) {
+                    break;
+                }
+                continue;
+            }
+            if (read == 0) {
+                break;
+            }
+            if (NowMs() - started < kUploadPollMs / 2) {
+                http->Close();
+                error = "读取计划服务响应失败";
+                return false;
+            }
         }
-        body.append(chunk, static_cast<size_t>(read));
-        if (body.size() > 256 * 1024) {
-            break;
+        http->Close();
+    } else {
+        status = http->GetStatusCode();
+        body.clear();
+        char chunk[2048];
+        while (true) {
+            const int read = http->Read(chunk, sizeof(chunk));
+            if (read < 0) {
+                http->Close();
+                error = "读取计划服务响应失败";
+                return false;
+            }
+            if (read == 0) {
+                break;
+            }
+            body.append(chunk, static_cast<size_t>(read));
+            if (body.size() > 256 * 1024) {
+                break;
+            }
         }
+        http->Close();
     }
-    http->Close();
 
     if (status >= 200 && status < 300) {
         return true;
@@ -219,7 +393,7 @@ bool PlanClient::Recognize(std::string wav, std::string& text,
     int status = 0;
     // 识别超时单独设 30s：接口没上线时不要让学生干等两分钟
     if (!HttpRequest("POST", "/api/device/v1/asr", token, "audio/wav",
-                     std::move(wav), body, status, error, 30000)) {
+                     std::move(wav), body, status, error, 30000, true)) {
         ESP_LOGW(TAG, "asr failed: %s", error.c_str());
         if (error.find("连接") != std::string::npos) {
             error = "识别服务连不上（可能还没开通）";
@@ -267,7 +441,8 @@ std::string PlanClient::Today() {
 }
 
 bool PlanClient::Fetch(const std::string& period, const std::string& date,
-                       std::vector<PlanTask>& tasks, std::string& error) {
+                       std::vector<PlanTask>& tasks, std::string& error,
+                       uint32_t cancel_token) {
     error.clear();
     std::string token;
     if (!LoadDeviceToken(token, error)) {
@@ -280,7 +455,8 @@ bool PlanClient::Fetch(const std::string& period, const std::string& date,
     }
     std::string body;
     int status = 0;
-    if (!HttpRequest("GET", path, token, nullptr, "", body, status, error)) {
+    if (!HttpRequest("GET", path, token, nullptr, "", body, status, error,
+                     kHttpTimeoutMs, false, cancel_token)) {
         ESP_LOGW(TAG, "fetch failed: %s", error.c_str());
         return false;
     }
@@ -291,7 +467,7 @@ bool PlanClient::Fetch(const std::string& period, const std::string& date,
 
 bool PlanClient::Ingest(const std::string& period, const std::string& date,
                         std::string wav, std::vector<PlanTask>& out,
-                        std::string& error) {
+                        std::string& error, uint32_t cancel_token) {
     error.clear();
     if (wav.empty()) {
         error = "没有可上传的录音";
@@ -310,7 +486,8 @@ bool PlanClient::Ingest(const std::string& period, const std::string& date,
     int status = 0;
     const size_t wav_bytes = wav.size();
     if (!HttpRequest("POST", path, token, "audio/wav",
-                     std::move(wav), body, status, error, kUploadTimeoutMs)) {
+                     std::move(wav), body, status, error, kUploadTimeoutMs,
+                     true, cancel_token)) {
         ESP_LOGW(TAG, "ingest failed (%u bytes): %s",
                  static_cast<unsigned>(wav_bytes), error.c_str());
         return false;
@@ -323,7 +500,7 @@ bool PlanClient::Ingest(const std::string& period, const std::string& date,
 }
 
 bool PlanClient::AddTasks(const std::vector<std::string>& texts,
-                          std::string& error) {
+                          std::string& error, uint32_t cancel_token) {
     error.clear();
     if (texts.empty()) {
         error = "没有可添加的计划";
@@ -349,7 +526,7 @@ bool PlanClient::AddTasks(const std::vector<std::string>& texts,
     int status = 0;
     if (!HttpRequest("POST", "/api/device/v1/plan/tasks", token,
                      "application/json", std::move(content), body, status,
-                     error, kUploadTimeoutMs)) {
+                     error, kUploadTimeoutMs, true, cancel_token)) {
         ESP_LOGW(TAG, "add tasks failed: %s", error.c_str());
         return false;
     }
@@ -359,7 +536,7 @@ bool PlanClient::AddTasks(const std::vector<std::string>& texts,
 }
 
 bool PlanClient::UpdateText(const std::string& id, const std::string& text,
-                            std::string& error) {
+                            std::string& error, uint32_t cancel_token) {
     error.clear();
     if (id.empty() || text.empty()) {
         error = "没有要修改的内容";
@@ -380,11 +557,12 @@ bool PlanClient::UpdateText(const std::string& id, const std::string& text,
     int status = 0;
     const std::string path = "/api/device/v1/plan/tasks/" + UrlEncode(id);
     return HttpRequest("PATCH", path, token, "application/json",
-                       std::move(content), body, status, error);
+                       std::move(content), body, status, error,
+                       kHttpTimeoutMs, false, cancel_token);
 }
 
 bool PlanClient::SetDone(const std::string& id, bool done,
-                         std::string& error) {
+                         std::string& error, uint32_t cancel_token) {
     error.clear();
     std::string token;
     if (!LoadDeviceToken(token, error)) {
@@ -402,10 +580,12 @@ bool PlanClient::SetDone(const std::string& id, bool done,
     const std::string path =
         "/api/device/v1/plan/tasks/" + UrlEncode(id) + "/check";
     return HttpRequest("POST", path, token, "application/json",
-                       std::move(content), body, status, error);
+                       std::move(content), body, status, error,
+                       kHttpTimeoutMs, false, cancel_token);
 }
 
-bool PlanClient::Remove(const std::string& id, std::string& error) {
+bool PlanClient::Remove(const std::string& id, std::string& error,
+                        uint32_t cancel_token) {
     error.clear();
     std::string token;
     if (!LoadDeviceToken(token, error)) {
@@ -416,11 +596,12 @@ bool PlanClient::Remove(const std::string& id, std::string& error) {
     const std::string path =
         "/api/device/v1/plan/tasks/" + UrlEncode(id);
     return HttpRequest("DELETE", path, token, nullptr, "", body, status,
-                       error);
+                       error, kHttpTimeoutMs, false, cancel_token);
 }
 
 bool PlanClient::EditWithVoice(const std::string& id, std::string wav,
-                               PlanTask& out, std::string& error) {
+                               PlanTask& out, std::string& error,
+                               uint32_t cancel_token) {
     error.clear();
     if (wav.empty()) {
         error = "没有可上传的录音";
@@ -435,7 +616,7 @@ bool PlanClient::EditWithVoice(const std::string& id, std::string wav,
     const std::string path =
         "/api/device/v1/plan/tasks/" + UrlEncode(id) + "/edit";
     if (!HttpRequest("POST", path, token, "audio/wav", std::move(wav), body,
-                     status, error, kUploadTimeoutMs)) {
+                     status, error, kUploadTimeoutMs, true, cancel_token)) {
         ESP_LOGW(TAG, "edit failed: %s", error.c_str());
         return false;
     }
@@ -456,4 +637,14 @@ bool PlanClient::EditWithVoice(const std::string& id, std::string wav,
     }
     out = parsed.front();
     return true;
+}
+
+uint32_t PlanClient::BeginRequest() {
+    return s_upload_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void PlanClient::CancelRequests() {
+    // 让所有已发出的 token（<= 当前 seq）全部失效；之后新申请的 token 不受影响。
+    const uint32_t seq = s_upload_seq.load(std::memory_order_acquire);
+    s_upload_cancel_epoch.store(seq, std::memory_order_release);
 }

@@ -597,15 +597,14 @@ void LaunchPet(screen_lifecycle_cb_t lifecycle_cb) {
 
 void LaunchOral(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
-    lv_obj_t* app = OralScreen::Create();
+    // 把来源页传给口语页：返回时复用同一张来源页（不再新建 Home），
+    // 由 OralScreen 在返回时异步删除口语页，避免来源页+状态栏定时器泄漏。
+    lv_obj_t* app = OralScreen::Create(old_scr);
     if (app == nullptr) {
         return;
     }
     screen_attach_lifecycle(app, lifecycle_cb);
     lv_screen_load(app);
-    if (old_scr != nullptr && old_scr != app) {
-        // 保留来源页，返回时由 OralScreen 新建 HomeScreen。
-    }
 }
 
 void OpenPodcastFromCurrentAsync(void* /*arg*/) {

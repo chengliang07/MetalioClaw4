@@ -149,7 +149,11 @@ PetUi s_ui;
 lv_obj_t* s_bound_screen = nullptr;
 lv_obj_t* s_return_screen = nullptr;
 PetState s_state;
+// s_has_state 只表示进程内有可用的缓存快照：用于首屏占位和气泡文案，
+// 不再决定"是否刷新"——每次 SCREEN_LIFECYCLE_LOAD 都会后台拉一次。
 bool s_has_state = false;
+// 最近一次加载失败：保留缓存画面，点宠物作为重试入口（仅 LVGL 线程访问）。
+bool s_load_failed = false;
 std::string s_stage;
 int32_t s_body_base_x = 0;
 int32_t s_body_base_y = 0;
@@ -817,6 +821,11 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
         lv_tick_elaps(s_last_active_ms) > 25000) {
         ESP_LOGW(TAG, "pet request timeout, clearing busy");
         s_busy.store(false, std::memory_order_release);
+        // 超时兜底：保留已有缓存画面，给出可重试的提示（点宠物重试）。
+        s_load_failed = true;
+        if (s_screen_active.load(std::memory_order_relaxed)) {
+            SetStatus(I18n::T("网络异常，点我重试"));
+        }
     }
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
@@ -1355,6 +1364,7 @@ void StartIdleTimer() {
 
 void OnBackClicked(lv_event_t* /*event*/);
 void OnPetClicked(lv_event_t* /*event*/);
+void OnBubbleClicked(lv_event_t* /*event*/);
 void OnEggClicked(lv_event_t* /*event*/);
 void OnSwipeBack();
 void OnScreenUnloaded(lv_event_t* event);
@@ -1617,9 +1627,12 @@ void BuildContent(lv_obj_t* screen) {
     lv_obj_set_style_bg_opa(bubble_card, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(bubble_card, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(bubble_card, 0, LV_PART_MAIN);
-    lv_obj_remove_flag(bubble_card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(bubble_card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(bubble_card, LV_OBJ_FLAG_HIDDEN);
+    // 加载失败时气泡就是"点我重试"的按钮；其余时候点击无副作用。
+    screen_swipe_back_ignore(bubble_card, true);
+    lv_obj_add_event_cb(bubble_card, OnBubbleClicked, LV_EVENT_CLICKED,
+                        nullptr);
 
     s_ui.bubble = lv_label_create(bubble_card);
     lv_label_set_text(s_ui.bubble, "");
@@ -1707,9 +1720,27 @@ void PostRequestResult(RequestResult* result) {
                 }
                 s_busy.store(false, std::memory_order_release);
                 if (!resolved->success) {
-                    SetStatus(ErrorText(*resolved));
+                    if (resolved->kind == RequestKind::Load) {
+                        // 失败保留缓存状态，只提示并提供"点我重试"入口。
+                        s_load_failed = true;
+                        // 设备未绑定/未授权不是网络抖动，保留明确原因，
+                        // 避免被"网络异常"误导（重试入口仍然可用）。
+                        if (resolved->error.find("未绑定") !=
+                                std::string::npos ||
+                            resolved->error.find("未授权") !=
+                                std::string::npos) {
+                            SetStatus(ErrorText(*resolved));
+                        } else {
+                            SetStatus(I18n::T("网络异常，点我重试"));
+                        }
+                        ESP_LOGW(TAG, "pet load failed: %s",
+                                 resolved->error.c_str());
+                    } else {
+                        SetStatus(ErrorText(*resolved));
+                    }
                     return;
                 }
+                s_load_failed = false;
                 SetStatus("");
                 SetState(resolved->state);
             },
@@ -1737,8 +1768,9 @@ void StartWorker(RequestKind kind) {
             },
             "pet_request", 8192, context) != pdPASS) {
         s_busy.store(false, std::memory_order_release);
+        s_load_failed = true;
         delete context;
-        SetStatus(I18n::T("宠物请求启动失败"));
+        SetStatus(I18n::T("宠物请求启动失败，点我重试"));
     }
 }
 
@@ -1757,6 +1789,13 @@ void OnPetClicked(lv_event_t* /*event*/) {
         UpdateBubble();
         return;
     }
+    // 上次刷新失败时，点宠物当"重试"入口；成功前继续显示缓存。
+    if (s_load_failed && !s_busy.load(std::memory_order_relaxed)) {
+        s_load_failed = false;
+        SetStatus(I18n::T("正在刷新…"));
+        StartWorker(RequestKind::Load);
+        return;
+    }
     Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
     // 睡着时点一下先睁眼醒来，不要闭着眼睛做动作。
     if (s_mood == PetMood::Sleep) {
@@ -1765,6 +1804,16 @@ void OnPetClicked(lv_event_t* /*event*/) {
     }
     // 点宠物只做随机互动（走动 / 弹跳 / 开心 / 好奇），不再开语音会话。
     PlayRandomReaction();
+}
+
+void OnBubbleClicked(lv_event_t* /*event*/) {
+    if (!s_load_failed || s_busy.load(std::memory_order_relaxed)) {
+        return;
+    }
+    s_load_failed = false;
+    s_last_active_ms = lv_tick_get();
+    SetStatus(I18n::T("正在刷新…"));
+    StartWorker(RequestKind::Load);
 }
 
 void ReturnHome() {
@@ -1803,6 +1852,9 @@ void OnScreenUnloaded(lv_event_t* event) {
     }
     s_screen_active.store(false, std::memory_order_release);
     s_busy.store(false, std::memory_order_release);
+    s_load_failed = false;
+    // 失败/加载提示不跨页面实例残留；下次进页面重新拉取时再按结果设置。
+    s_status_text.clear();
     s_session.fetch_add(1, std::memory_order_acq_rel);
     s_request_generation.fetch_add(1, std::memory_order_acq_rel);
     StopVoiceUi();
@@ -1817,6 +1869,8 @@ void OnScreenDeleted(lv_event_t* event) {
     }
     StopVoiceUi();
     StopIdleTimer();
+    s_load_failed = false;
+    s_status_text.clear();
     s_walk_offset = 0;
     s_has_pending_reaction = false;
     s_voice_paused_for_menu = false;
@@ -1890,11 +1944,15 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_has_transient = false;
         s_has_pending_reaction = false;
         StartIdleTimer();
+        // 先画进程内缓存（首屏占位），再每次进入页面都后台刷新一次；
+        // 失败时保留缓存并提示"点我重试"（见 PostRequestResult / OnPetClicked）。
         if (s_has_state) {
             SetState(s_state);
         } else {
-            StartWorker(RequestKind::Load);
+            SetStatus(I18n::T("正在加载…"));
         }
+        s_load_failed = false;
+        StartWorker(RequestKind::Load);
         // 从某个丢返回时，默认回到 6 个丢的弹窗，而不是猫头鹰本体。
         if (s_menu_wanted && s_ui.menu == nullptr) {
             BuildMenu();
@@ -1905,6 +1963,8 @@ void PetScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         ESP_LOGI(TAG, "unload: pet_screen");
         s_screen_active.store(false, std::memory_order_release);
         s_busy.store(false, std::memory_order_release);
+        s_load_failed = false;
+        s_status_text.clear();
         s_session.fetch_add(1, std::memory_order_acq_rel);
         s_request_generation.fetch_add(1, std::memory_order_acq_rel);
         // 从弹窗点进应用后，返回时还要停在那 6 格弹窗上，所以这里保留菜单。

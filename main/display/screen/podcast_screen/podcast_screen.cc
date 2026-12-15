@@ -136,7 +136,9 @@ constexpr size_t kMaxCachedEpisodes = 12;
 constexpr int64_t kMaxAudioFileBytes = 96 * 1024 * 1024;
 
 // 落盘在加载线程里做（不要再放回 LVGL 线程：写卡几十到几百毫秒会吃掉帧）。
+std::mutex s_list_cache_file_mutex;
 void SaveListCacheItems(const PodcastList& items, time_t at) {
+    std::lock_guard<std::mutex> lock(s_list_cache_file_mutex);
     FILE* file = std::fopen(kListCachePath, "w");
     if (file == nullptr) {
         return;
@@ -317,6 +319,64 @@ uint32_t CurrentSession() {
 bool IsCurrentSession(uint32_t session) {
     return s_screen_active.load(std::memory_order_relaxed) &&
            session == CurrentSession();
+}
+
+// 当前播放节目在最新列表里的下标。列表刷新/重排后 s_current_index 可能已过期，
+// URL 过期重试、直连降级、点击看门狗等路径统一按 podcast_id 反查。
+bool FindCurrentPodcastIndex(size_t& index) {
+    if (s_current_podcast_id.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < s_items.size(); ++i) {
+        if (s_items[i].id == s_current_podcast_id) {
+            index = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 播完一集：按 podcast_id 更新本地列表/cache 的 completed，并失效 30 分钟列表
+// 缓存（PodcastClient 内存缓存 + 页面本地新鲜度），下次进页/刷新重新拉取。
+// SD 列表缓存交给后台任务重写，不阻塞 LVGL 线程。
+void MarkCurrentPodcastCompleted() {
+    if (s_current_podcast_id.empty()) {
+        return;
+    }
+    bool changed = false;
+    auto mark = [&](PodcastList& items) {
+        for (auto& item : items) {
+            if (item.id == s_current_podcast_id && !item.completed) {
+                item.completed = true;
+                changed = true;
+            }
+        }
+    };
+    mark(s_items);
+    mark(s_cached_items);
+    PodcastClient::InvalidateListCache();
+    // 让下一次 SCREEN_LIFECYCLE_LOAD 重新拉列表，而不是继续用旧的 30 分钟缓存。
+    s_items_at = 0;
+    // 磁盘缓存同步更新 completed，但时间戳写成 1（故意判为过期）：
+    // 冷启动即使先显示缓存也不会把下一轮刷新挡在 30 分钟窗口外。
+    if (!s_cached_items.empty() &&
+        SdCardManager::GetInstance().IsMounted()) {
+        auto* snapshot = new PodcastList(s_cached_items);
+        if (CreatePsramTask(
+                [](void* arg) {
+                    std::unique_ptr<PodcastList> items(
+                        static_cast<PodcastList*>(arg));
+                    SaveListCacheItems(*items, static_cast<time_t>(1));
+                    DeleteCurrentPsramTask();
+                },
+                "podcast_list_inv", 6144, snapshot, 2, nullptr) != pdPASS) {
+            delete snapshot;
+        }
+    }
+    if (changed) {
+        ESP_LOGI(TAG, "podcast completed: %s",
+                 s_current_podcast_id.c_str());
+    }
 }
 
 bool DownloadAudioToCache(const std::string& url, const std::string& path,
@@ -621,6 +681,18 @@ void UpdateTimeLabel(int position, int duration) {
     lv_label_set_text(s_ui.time_label, text);
 }
 
+// 播完/拖到结尾后的统一停止态。Seek 到结尾时播放器内部只调用 Stop()，
+// 不会发 Finished 事件，所以页面必须自己调用这里。
+void ApplyPlaybackFinishedUi(const char* status) {
+    s_preparing_play.store(false, std::memory_order_release);
+    s_playback_active.store(false, std::memory_order_release);
+    s_playing = false;
+    s_paused = false;
+    UpdateControls(false, false);
+    MarkCurrentPodcastCompleted();
+    SetStatusDirect(status);
+}
+
 void OnProgressTimer(lv_timer_t* /*timer*/) {
     if (!s_screen_active.load(std::memory_order_relaxed) ||
         s_ui.progress == nullptr) {
@@ -650,10 +722,19 @@ void OnProgressReleased(lv_event_t* event) {
         return;
     }
     const int target = lv_slider_get_value(s_ui.progress);
+    const int duration = PodcastPlayer::GetDurationSeconds();
+    // 拖到结尾等价于播完：Seek() 内部只会 Stop()，不会发 Finished 事件。
+    const bool seek_to_end = duration > 0 && target >= duration;
     std::string error;
     if (!PodcastPlayer::Seek(target, error)) {
         SetStatusDirect(error.empty() ? I18n::T("暂不支持拖动")
                                       : error.c_str());
+        return;
+    }
+    if (seek_to_end) {
+        UpdateTimeLabel(duration, duration);
+        ApplyPlaybackFinishedUi(I18n::T("播放结束"));
+        RebuildList();
         return;
     }
     UpdateTimeLabel(target, PodcastPlayer::GetDurationSeconds());
@@ -942,11 +1023,21 @@ void ClickWatchdogCb(lv_timer_t* timer) {
         return;
     }
     s_click_retry_used = true;
+    size_t retry_index = 0;
+    if (!FindCurrentPodcastIndex(retry_index)) {
+        // 列表刷新后已找不到当前节目：不能用过期下标去点别的节目。
+        s_preparing_play.store(false, std::memory_order_release);
+        s_playback_active.store(false, std::memory_order_release);
+        UpdateControls(false, false);
+        SetStatusDirect(I18n::T("播放失败"));
+        return;
+    }
+    s_current_index = retry_index;
     ESP_LOGW(TAG, "click watchdog: retry once id=%s",
              s_current_podcast_id.c_str());
     PodcastClient::InvalidatePlayUrl(s_current_podcast_id);
     SetStatusDirect(I18n::T("正在刷新播放地址..."));
-    BeginPlayAt(s_current_index);
+    BeginPlayAt(retry_index);
 }
 
 void ArmClickWatchdog() {
@@ -1440,12 +1531,7 @@ void ApplyPlayerEvent(void* data) {
             SetStatusDirect(I18n::T("已暂停"));
             break;
         case PodcastPlayerEvent::Finished:
-            s_preparing_play.store(false, std::memory_order_release);
-            s_playback_active.store(false, std::memory_order_release);
-            s_playing = false;
-            s_paused = false;
-            UpdateControls(false, false);
-            SetStatusDirect(I18n::T("播放结束"));
+            ApplyPlaybackFinishedUi(I18n::T("播放结束"));
             break;
         case PodcastPlayerEvent::Error:
             s_preparing_play.store(false, std::memory_order_release);
@@ -1455,37 +1541,47 @@ void ApplyPlayerEvent(void* data) {
             // 直连 CDN 播不了（连接被重置/超时）：降级到 /play 同域代理再试一次。
             if (s_current_direct.load(std::memory_order_relaxed) &&
                 !s_direct_fallback_done && !s_current_podcast_id.empty()) {
-                s_direct_fallback_done = true;
-                ESP_LOGW(TAG, "direct CDN playback failed, retry via /play");
-                PodcastClient::ReportDirectStreamFailure();
-                PodcastClient::InvalidatePlayUrl(s_current_podcast_id);
-                SetStatusDirect(I18n::T("正在刷新播放地址..."));
-                BeginPlayAt(s_current_index);
-                break;
+                size_t retry_index = 0;
+                if (FindCurrentPodcastIndex(retry_index)) {
+                    s_direct_fallback_done = true;
+                    s_current_index = retry_index;
+                    ESP_LOGW(TAG,
+                             "direct CDN playback failed, retry via /play");
+                    PodcastClient::ReportDirectStreamFailure();
+                    PodcastClient::InvalidatePlayUrl(s_current_podcast_id);
+                    SetStatusDirect(I18n::T("正在刷新播放地址..."));
+                    BeginPlayAt(retry_index);
+                    break;
+                }
             }
             UpdateControls(false, false);
             SetStatusDirect(event->detail.empty()
                                 ? I18n::T("播放失败")
                                 : event->detail.c_str());
             break;
-        case PodcastPlayerEvent::UrlExpired:
-            if (!s_url_retried && !s_current_podcast_id.empty() &&
-                s_current_index < s_items.size()) {
+        case PodcastPlayerEvent::UrlExpired: {
+            size_t retry_index = 0;
+            if (!s_url_retried && FindCurrentPodcastIndex(retry_index)) {
                 s_url_retried = true;
+                s_current_index = retry_index;
                 // 直连 /stream 被拒说明后端改了地址规则：关掉直连，回退到 /play。
                 PodcastClient::ReportDirectStreamFailure();
                 PodcastClient::InvalidatePlayUrl(s_current_podcast_id);
-                ESP_LOGW(TAG, "signed url expired, retry once");
+                ESP_LOGW(TAG, "signed url expired, retry once id=%s index=%u",
+                         s_current_podcast_id.c_str(),
+                         static_cast<unsigned>(retry_index));
                 SetStatusDirect(I18n::T("正在刷新播放地址..."));
-                BeginPlayAt(s_current_index);
+                BeginPlayAt(retry_index);
             } else {
                 s_preparing_play.store(false, std::memory_order_release);
+                s_playback_active.store(false, std::memory_order_release);
                 s_playing = false;
                 s_paused = false;
                 UpdateControls(false, false);
                 SetStatusDirect(I18n::T("播放地址已过期"));
             }
             break;
+        }
     }
     // 播放状态变化后同步列表高亮（“正在播放”/暂停/结束）。
     if (event->event != PodcastPlayerEvent::UrlExpired) {
