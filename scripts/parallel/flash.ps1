@@ -9,19 +9,33 @@
   retries until the port settles.
 
   Modes:
-    -Mode app     (default) flash bootloader/app/assets per build/flash_args
-    -Mode merged  (release) write one merged image at 0x0
+    -Mode app     (default, daily) write ONLY the app partition at 0x400000
+                  (build/xiaozhi.bin). This never writes 0x0, so NVS
+                  (WiFi password/settings) is untouched.
+    -Mode all     write the partition set listed in build/flash_args
+                  (bootloader, partition table, otadata, model, assets,
+                  factory_test). Still never writes 0x0; NVS is untouched.
+                  Use only when models/assets/partition table changed.
+    -Mode merged  (factory/recovery ONLY) write one merged image at 0x0.
+                  This ERASES NVS (WiFi password/settings). Requires -Image and
+                  the explicit -AllowEraseNvs confirmation switch.
+
+  Daily flashing must only write the app partition (0x400000; see
+  scripts/flash-all.ps1 in the main window). Never use -Mode merged for daily work.
 
 .EXAMPLE
   ./scripts/parallel/flash.ps1 -Owner integration
-  ./scripts/parallel/flash.ps1 -Owner integration -Mode merged -Image build_artifacts/Metalio_Claw4_2.0.142.bin
+  ./scripts/parallel/flash.ps1 -Owner integration -Mode all
+  # Factory/recovery only; erases NVS:
+  ./scripts/parallel/flash.ps1 -Owner integration -Mode merged -Image releases/factory.bin -AllowEraseNvs
 #>
 param(
     [string]$Owner = "unknown",
     [string]$Port = "COM12",
     [int]$Baud = 921600,
-    [ValidateSet("app", "merged")][string]$Mode = "app",
+    [ValidateSet("app", "all", "merged")][string]$Mode = "app",
     [string]$Image = "",
+    [switch]$AllowEraseNvs,
     [int]$Retries = 12,
     [int]$LockTimeoutSec = 900
 )
@@ -31,7 +45,7 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 
 $py = 'D:\Espressif\tools\python\v5.5.6\venv\Scripts\python.exe'
-# 锁与日志放在仓库根的 .gates/（build/ 在部分权限环境下不可写）
+# Lock and logs live under <repo>/.gates/ (build/ is not writable in some sandboxes).
 $stateDir = Join-Path $root ".gates"
 $logDir = Join-Path $stateDir "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -39,11 +53,22 @@ $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $log = Join-Path $logDir "flash_${stamp}_$Owner.log"
 
 if ($Mode -eq 'merged') {
+    if (-not $AllowEraseNvs) {
+        Write-Host "[flash] REFUSED: -Mode merged writes a merged image at 0x0 and ERASES NVS (WiFi password and all settings)." -ForegroundColor Red
+        Write-Host "[flash] Daily flashing must use app partitions (0x400000 app; scripts/flash-all.ps1 or -Mode app)." -ForegroundColor Red
+        Write-Host "[flash] Factory/recovery only: rerun with -AllowEraseNvs and a valid -Image." -ForegroundColor Yellow
+        exit 2
+    }
     if ([string]::IsNullOrWhiteSpace($Image)) { Write-Host "[flash] -Mode merged requires -Image"; exit 2 }
     if (-not (Test-Path $Image)) { Write-Host "[flash] image not found: $Image"; exit 2 }
     $Image = (Resolve-Path $Image).Path
+    Write-Host "[flash] WARNING: factory/recovery flash at 0x0 will erase NVS (WiFi credentials/settings)" -ForegroundColor Yellow
 }
-if ($Mode -eq 'app' -and -not (Test-Path (Join-Path $root 'build\flash_args'))) {
+if ($Mode -eq 'app' -and -not (Test-Path (Join-Path $root 'build\xiaozhi.bin'))) {
+    Write-Host "[flash] build/xiaozhi.bin missing, build first"
+    exit 2
+}
+if ($Mode -eq 'all' -and -not (Test-Path (Join-Path $root 'build\flash_args'))) {
     Write-Host "[flash] build/flash_args missing, build first"
     exit 2
 }
@@ -75,6 +100,11 @@ try {
     $ok = $false
     for ($i = 1; $i -le $Retries -and -not $ok; $i++) {
         if ($Mode -eq 'app') {
+            Push-Location (Join-Path $root 'build')
+            & $py -m esptool --chip esp32p4 -p $Port -b $Baud --before default_reset --after hard_reset write_flash 0x400000 xiaozhi.bin *> $log
+            $rc = $LASTEXITCODE
+            Pop-Location
+        } elseif ($Mode -eq 'all') {
             Push-Location (Join-Path $root 'build')
             & $py -m esptool --chip esp32p4 -p $Port -b $Baud --before default_reset --after hard_reset write_flash "@flash_args" *> $log
             $rc = $LASTEXITCODE

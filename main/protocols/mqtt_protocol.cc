@@ -4,11 +4,35 @@
 #include "settings.h"
 
 #include <esp_log.h>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <arpa/inet.h>
 #include "assets/lang_config.h"
 
 #define TAG "MQTT"
+
+namespace {
+constexpr size_t kAesKeySize = 16;
+constexpr size_t kAesNonceSize = 16;
+
+bool IsValidUdpServerHost(const std::string& host) {
+    if (host.empty() || host.size() > 255) {
+        return false;
+    }
+    if (host.front() == '.' || host.back() == '.') {
+        return false;
+    }
+    for (unsigned char c : host) {
+        if (!std::isalnum(c) && c != '.' && c != '-' && c != '_' && c != ':' &&
+            c != '[' && c != ']') {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
 
 MqttProtocol::MqttProtocol() {
     event_group_handle_ = xEventGroupCreate();
@@ -99,7 +123,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     });
 
     mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
-        cJSON* root = cJSON_Parse(payload.c_str());
+        cJSON* root = cJSON_ParseWithLength(payload.data(), payload.size());
         if (root == nullptr) {
             ESP_LOGE(TAG, "Failed to parse json message %s", payload.c_str());
             return;
@@ -115,8 +139,12 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             ParseServerHello(root);
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
             auto session_id = cJSON_GetObjectItem(root, "session_id");
-            ESP_LOGI(TAG, "Received goodbye message, session_id: %s", session_id ? session_id->valuestring : "null");
-            if (session_id == nullptr || session_id_ == session_id->valuestring) {
+            // 字段缺失或类型错误时按“全局 goodbye”处理，但绝不直接解引用 NULL。
+            const char* session_id_str =
+                cJSON_IsString(session_id) ? session_id->valuestring : nullptr;
+            ESP_LOGI(TAG, "Received goodbye message, session_id: %s",
+                     session_id_str != nullptr ? session_id_str : "null");
+            if (session_id_str == nullptr || session_id_ == session_id_str) {
                 Application::GetInstance().Schedule([this]() {
                     CloseAudioChannel();
                 });
@@ -134,7 +162,21 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     size_t pos = endpoint.find(':');
     if (pos != std::string::npos) {
         broker_address = endpoint.substr(0, pos);
-        broker_port = std::stoi(endpoint.substr(pos + 1));
+        const std::string port_str = endpoint.substr(pos + 1);
+        errno = 0;
+        char* end = nullptr;
+        const long parsed_port = strtol(port_str.c_str(), &end, 10);
+        if (broker_address.empty() || port_str.empty() || errno != 0 ||
+            end == port_str.c_str() || *end != '\0' || parsed_port < 1 ||
+            parsed_port > 65535) {
+            ESP_LOGE(TAG, "Invalid MQTT endpoint: %s", endpoint.c_str());
+            mqtt_.reset();
+            if (report_error) {
+                SetError(Lang::Strings::SERVER_NOT_FOUND);
+            }
+            return false;
+        }
+        broker_port = static_cast<int>(parsed_port);
     } else {
         broker_address = endpoint;
     }
@@ -157,6 +199,10 @@ bool MqttProtocol::SendText(const std::string& text) {
     if (publish_topic_.empty()) {
         return false;
     }
+    if (mqtt_ == nullptr) {
+        ESP_LOGE(TAG, "MQTT client is not ready");
+        return false;
+    }
     if (!mqtt_->Publish(publish_topic_, text)) {
         ESP_LOGE(TAG, "Failed to publish message: %s", text.c_str());
         SetError(Lang::Strings::SERVER_ERROR);
@@ -167,7 +213,19 @@ bool MqttProtocol::SendText(const std::string& text) {
 
 bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     std::lock_guard<std::mutex> lock(channel_mutex_);
-    if (udp_ == nullptr) {
+    if (udp_ == nullptr || packet == nullptr) {
+        return false;
+    }
+    // hello 未成功或 nonce 长度异常时拒绝发送，避免对 nonce 缓冲区越界写。
+    if (aes_nonce_.size() != kAesNonceSize) {
+        ESP_LOGE(TAG, "Invalid AES nonce length: %u, expected %u",
+                 static_cast<unsigned>(aes_nonce_.size()),
+                 static_cast<unsigned>(kAesNonceSize));
+        return false;
+    }
+    if (packet->payload.size() > 0xFFFF) {
+        ESP_LOGE(TAG, "Audio payload too large: %u",
+                 static_cast<unsigned>(packet->payload.size()));
         return false;
     }
 
@@ -255,8 +313,9 @@ bool MqttProtocol::OpenAudioChannel() {
          * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
          * |payload payload_len|
          */
-        if (data.size() < sizeof(aes_nonce_)) {
-            ESP_LOGE(TAG, "Invalid audio packet size: %u", data.size());
+        if (data.size() < kAesNonceSize) {
+            ESP_LOGE(TAG, "Invalid audio packet size: %u",
+                     static_cast<unsigned>(data.size()));
             return;
         }
         if (data[0] != 0x01) {
@@ -273,11 +332,11 @@ bool MqttProtocol::OpenAudioChannel() {
             ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu", sequence, remote_sequence_ + 1);
         }
 
-        size_t decrypted_size = data.size() - aes_nonce_.size();
+        size_t decrypted_size = data.size() - kAesNonceSize;
         size_t nc_off = 0;
         uint8_t stream_block[16] = {0};
         auto nonce = (uint8_t*)data.data();
-        auto encrypted = (uint8_t*)data.data() + aes_nonce_.size();
+        auto encrypted = (uint8_t*)data.data() + kAesNonceSize;
         auto packet = std::make_unique<AudioStreamPacket>();
         packet->sample_rate = server_sample_rate_;
         packet->frame_duration = server_frame_duration_;
@@ -327,8 +386,9 @@ std::string MqttProtocol::GetHelloMessage() {
 
 void MqttProtocol::ParseServerHello(const cJSON* root) {
     auto transport = cJSON_GetObjectItem(root, "transport");
-    if (transport == nullptr || strcmp(transport->valuestring, "udp") != 0) {
-        ESP_LOGE(TAG, "Unsupported transport: %s", transport->valuestring);
+    if (!cJSON_IsString(transport) || strcmp(transport->valuestring, "udp") != 0) {
+        ESP_LOGE(TAG, "Unsupported transport: %s",
+                 cJSON_IsString(transport) ? transport->valuestring : "(missing)");
         return;
     }
 
@@ -356,16 +416,60 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
         ESP_LOGE(TAG, "UDP is not specified");
         return;
     }
-    udp_server_ = cJSON_GetObjectItem(udp, "server")->valuestring;
-    udp_port_ = cJSON_GetObjectItem(udp, "port")->valueint;
-    auto key = cJSON_GetObjectItem(udp, "key")->valuestring;
-    auto nonce = cJSON_GetObjectItem(udp, "nonce")->valuestring;
 
-    // auto encryption = cJSON_GetObjectItem(udp, "encryption")->valuestring;
-    // ESP_LOGI(TAG, "UDP server: %s, port: %d, encryption: %s", udp_server_.c_str(), udp_port_, encryption);
-    aes_nonce_ = DecodeHexString(nonce);
+    auto server = cJSON_GetObjectItem(udp, "server");
+    auto port = cJSON_GetObjectItem(udp, "port");
+    auto key = cJSON_GetObjectItem(udp, "key");
+    auto nonce = cJSON_GetObjectItem(udp, "nonce");
+    if (!cJSON_IsString(server) || !cJSON_IsString(key) || !cJSON_IsString(nonce)) {
+        ESP_LOGE(TAG, "UDP hello: server/key/nonce must be strings");
+        return;
+    }
+    if (!cJSON_IsNumber(port)) {
+        ESP_LOGE(TAG, "UDP hello: port must be a number");
+        return;
+    }
+    const double port_value = port->valuedouble;
+    if (port_value < 1 || port_value > 65535 ||
+        port_value != static_cast<double>(static_cast<int>(port_value))) {
+        ESP_LOGE(TAG, "UDP hello: invalid port %.0f", port_value);
+        return;
+    }
+
+    std::string udp_server(server->valuestring);
+    if (!IsValidUdpServerHost(udp_server)) {
+        ESP_LOGE(TAG, "UDP hello: invalid server '%s'", udp_server.c_str());
+        return;
+    }
+
+    // key/nonce 都是十六进制字符串，解码后必须严格为 16 字节（AES-128）。
+    std::string key_bytes = DecodeHexString(key->valuestring);
+    std::string nonce_bytes = DecodeHexString(nonce->valuestring);
+    if (key_bytes.size() != kAesKeySize) {
+        ESP_LOGE(TAG,
+                 "UDP hello: invalid key (hex len %u, decoded %u bytes, expected 16)",
+                 static_cast<unsigned>(strlen(key->valuestring)),
+                 static_cast<unsigned>(key_bytes.size()));
+        return;
+    }
+    if (nonce_bytes.size() != kAesNonceSize) {
+        ESP_LOGE(TAG,
+                 "UDP hello: invalid nonce (hex len %u, decoded %u bytes, expected 16)",
+                 static_cast<unsigned>(strlen(nonce->valuestring)),
+                 static_cast<unsigned>(nonce_bytes.size()));
+        return;
+    }
+
+    // 全部校验通过后才落状态，避免半初始化。
     mbedtls_aes_init(&aes_ctx_);
-    mbedtls_aes_setkey_enc(&aes_ctx_, (const unsigned char*)DecodeHexString(key).c_str(), 128);
+    if (mbedtls_aes_setkey_enc(
+            &aes_ctx_, reinterpret_cast<const unsigned char*>(key_bytes.data()), 128) != 0) {
+        ESP_LOGE(TAG, "UDP hello: failed to set AES key");
+        return;
+    }
+    udp_server_ = std::move(udp_server);
+    udp_port_ = static_cast<int>(port_value);
+    aes_nonce_ = std::move(nonce_bytes);
     local_sequence_ = 0;
     remote_sequence_ = 0;
     xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
@@ -380,11 +484,24 @@ static inline uint8_t CharToHex(char c) {
     return 0;  // 对于无效输入，返回0
 }
 
+static inline bool IsHexChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+           (c >= 'a' && c <= 'f');
+}
+
 std::string MqttProtocol::DecodeHexString(const std::string& hex_string) {
+    // 奇数长度或含非十六进制字符时返回空串，避免越界读取 i+1。
+    if (hex_string.size() % 2 != 0) {
+        return "";
+    }
     std::string decoded;
     decoded.reserve(hex_string.size() / 2);
     for (size_t i = 0; i < hex_string.size(); i += 2) {
-        char byte = (CharToHex(hex_string[i]) << 4) | CharToHex(hex_string[i + 1]);
+        if (!IsHexChar(hex_string[i]) || !IsHexChar(hex_string[i + 1])) {
+            return "";
+        }
+        char byte = static_cast<char>((CharToHex(hex_string[i]) << 4) |
+                                      CharToHex(hex_string[i + 1]));
         decoded.push_back(byte);
     }
     return decoded;

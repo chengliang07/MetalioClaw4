@@ -20,9 +20,10 @@ public:
     void EraseAll();
 
     // 在内部 RAM 栈的专用任务上串行执行所有 NVS 写入。
-    static void EnqueueWrite(const std::string& ns,
+    // 返回 false 表示队列满/写任务不可用，本次写入被丢弃（同时会打错误日志）。
+    static bool EnqueueWrite(const std::string& ns,
                              const std::function<void(nvs_handle_t)>& fn);
-    // 等排队中的写入落盘（最多等 timeout_ms）。写完就立刻重启的路径
+    // 等排队的写入 + 正在执行的写入全部落盘（最多等 timeout_ms）。写完就立刻重启的路径
     // （例如 wifi_board 的 ResetWifiConfiguration）必须调用它。
     static bool Flush(uint32_t timeout_ms = 1000);
 

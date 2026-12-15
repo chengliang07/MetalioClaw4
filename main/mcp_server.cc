@@ -8,6 +8,8 @@
 #include <esp_log.h>
 #include <esp_app_desc.h>
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <esp_pthread.h>
 
@@ -33,6 +35,96 @@ bool TryGet(const PropertyList& props, const char* name, T* out) {
     } catch (...) {
         return false;
     }
+}
+
+// 固件升级只允许明确的 https:// URL（且不能为空/带空白控制字符/缺少主机名）。
+bool IsValidHttpsUrl(const std::string& url) {
+    constexpr const char* kHttpsScheme = "https://";
+    constexpr size_t kSchemeLen = 8;
+    if (url.size() <= kSchemeLen || url.size() > 1024) {
+        return false;
+    }
+    for (size_t i = 0; i < kSchemeLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(url[i])) != kHttpsScheme[i]) {
+            return false;
+        }
+    }
+    // 拒绝空白/控制字符，避免 HTTP 头注入或 URL 解析歧义。
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f) {
+            return false;
+        }
+    }
+    const size_t host_start = kSchemeLen;
+    size_t host_end = url.find_first_of("/?#", host_start);
+    if (host_end == std::string::npos) {
+        host_end = url.size();
+    }
+    const std::string authority = url.substr(host_start, host_end - host_start);
+    if (authority.empty() || authority.size() > 255) {
+        return false;
+    }
+    // 不接受 userinfo（https://user@host），避免主机解析歧义。
+    if (authority.find('@') != std::string::npos) {
+        return false;
+    }
+    std::string host;
+    std::string port;
+    if (authority.front() == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos || close <= 1) {
+            return false;
+        }
+        host = authority.substr(1, close - 1);
+        for (unsigned char c : host) {
+            if (!std::isxdigit(c) && c != ':' && c != '.') {
+                return false;
+            }
+        }
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                return false;
+            }
+            port = authority.substr(close + 2);
+        }
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            host = authority.substr(0, colon);
+            port = authority.substr(colon + 1);
+        } else {
+            host = authority;
+        }
+        if (host.empty()) {
+            return false;
+        }
+        for (unsigned char c : host) {
+            if (!std::isalnum(c) && c != '.' && c != '-' && c != '_') {
+                return false;
+            }
+        }
+    }
+    if (host.empty() || host.front() == '.' || host.back() == '.') {
+        return false;
+    }
+    if (authority.back() == ':') {
+        return false;
+    }
+    if (!port.empty()) {
+        if (port.size() > 5) {
+            return false;
+        }
+        for (unsigned char c : port) {
+            if (!std::isdigit(c)) {
+                return false;
+            }
+        }
+        const long port_value = strtol(port.c_str(), nullptr, 10);
+        if (port_value < 1 || port_value > 65535) {
+            return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -374,6 +466,11 @@ void McpServer::AddUserOnlyTools() {
         }),
         [this](const PropertyList& properties) -> ReturnValue {
             auto url = properties["url"].value<std::string>();
+            if (!IsValidHttpsUrl(url)) {
+                ESP_LOGW(TAG, "Reject invalid firmware upgrade URL: %s", url.c_str());
+                throw std::runtime_error(
+                    "Invalid firmware URL: must be a non-empty valid https:// URL");
+            }
             ESP_LOGI(TAG, "User requested firmware upgrade from URL: %s", url.c_str());
             
             auto& app = Application::GetInstance();
@@ -583,7 +680,8 @@ void McpServer::ParseMessage(const cJSON* json) {
     // Check JSONRPC version
     auto version = cJSON_GetObjectItem(json, "jsonrpc");
     if (version == nullptr || !cJSON_IsString(version) || strcmp(version->valuestring, "2.0") != 0) {
-        ESP_LOGE(TAG, "Invalid JSONRPC version: %s", version ? version->valuestring : "null");
+        ESP_LOGE(TAG, "Invalid JSONRPC version: %s",
+                 cJSON_IsString(version) ? version->valuestring : "null");
         return;
     }
     
@@ -657,7 +755,9 @@ void McpServer::ParseMessage(const cJSON* json) {
             ReplyError(id_int, "Invalid arguments");
             return;
         }
-        DoToolCall(id_int, std::string(tool_name->valuestring), tool_arguments);
+        // 远程 tools/call 一律不允许调用 user_only 工具。
+        DoToolCall(id_int, std::string(tool_name->valuestring), tool_arguments,
+                   /*allow_user_only=*/false);
     } else {
         ESP_LOGE(TAG, "Method not implemented: %s", method_str.c_str());
         ReplyError(id_int, "Method not implemented: " + method_str);
@@ -737,7 +837,8 @@ void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_o
     ReplyResult(id, json);
 }
 
-void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments) {
+void McpServer::DoToolCall(int id, const std::string& tool_name,
+                           const cJSON* tool_arguments, bool allow_user_only) {
     auto tool_iter = std::find_if(tools_.begin(), tools_.end(), 
                                  [&tool_name](const McpTool* tool) { 
                                      return tool->name() == tool_name; 
@@ -746,6 +847,15 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
     if (tool_iter == tools_.end()) {
         ESP_LOGE(TAG, "tools/call: Unknown tool: %s", tool_name.c_str());
         ReplyError(id, "Unknown tool: " + tool_name);
+        return;
+    }
+
+    // user_only 工具（重启/升级/截屏等）只允许本地受信路径显式放行调用；
+    // 远程 MCP 消息即使知道工具名也不能直接触发。
+    if ((*tool_iter)->user_only() && !allow_user_only) {
+        ESP_LOGW(TAG, "tools/call: reject user-only tool '%s' from remote call",
+                 tool_name.c_str());
+        ReplyError(id, "Tool is user-only and cannot be called remotely: " + tool_name);
         return;
     }
 

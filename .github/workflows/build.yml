@@ -111,7 +111,7 @@ jobs:
             .ccache
             build
             managed_components
-          key: idf-${{ matrix.name }}-${{ hashFiles('.github/workflows/build.yml', 'dependencies.lock', 'main/idf_component.yml', 'sdkconfig', 'main/CMakeLists.txt', 'main/Kconfig.projbuild') }}
+          key: idf-${{ matrix.name }}-${{ hashFiles('.github/workflows/build.yml', 'dependencies.lock', 'main/idf_component.yml', 'sdkconfig', 'sdkconfig.defaults', 'partitions/**', 'main/CMakeLists.txt', 'main/Kconfig.projbuild') }}
           restore-keys: |
             idf-${{ matrix.name }}-
 

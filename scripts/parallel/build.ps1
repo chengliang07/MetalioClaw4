@@ -27,7 +27,7 @@ Set-Location $root
 
 $py = 'D:\Espressif\tools\python\v5.5.6\venv\Scripts\python.exe'
 $idfPy = 'D:\esp\v5.5.6\esp-idf\tools\idf.py'
-# 锁与日志放在仓库根的 .gates/（build/ 在部分权限环境下不可写）
+# Lock and logs live under <repo>/.gates/ (build/ is not writable in some sandboxes).
 $stateDir = Join-Path $root ".gates"
 $logDir = Join-Path $stateDir "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

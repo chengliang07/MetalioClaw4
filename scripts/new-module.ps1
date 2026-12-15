@@ -73,9 +73,9 @@ Write-Host ''
 Write-Host '下一步：' -ForegroundColor Green
 Write-Host "  1. 新开一个对话窗口，打开目录：$workDir"
 Write-Host '  2. 直接说需求'
-Write-Host "  3. 编译：idf.py -DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON build"
-Write-Host "  4. 烧录：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\flash-device.ps1"
-Write-Host "  5. 完成后：git add -A; git commit; git push -u ssh-ci $branch"
-Write-Host '  6. 回主目录合并：git merge --no-ff ' + $branch
+Write-Host "  3. 只编译验证：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1"
+Write-Host "  4. 完成后提交并推送：git add -A; git commit; git push -u ssh-ci $branch"
+Write-Host '  5. 请主窗口汇总合并并烧录（模块窗口禁止运行 flash-all / flash-device / esptool，也不得自行合并进 main）'
+Write-Host '     主窗口会执行 scripts\flash-all.ps1：扫描四个分支 → 合并 → 编译 → 只写 app 分区 → 推送'
 Write-Host ''
 exit 0

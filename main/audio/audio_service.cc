@@ -3,6 +3,12 @@
 #include <esp_log.h>
 #include <cstring>
 #include "board.h"
+#include "application.h"
+
+// 主事件循环的本地打断信号（定义见 application.cc）。AudioService 作为
+// SetBargeInVad 的默认回调统一置位，避免各唤醒词实现各自依赖 Application 全局变量。
+extern std::atomic<bool> g_barge_in_pending;
+extern std::atomic<Application*> g_barge_in_app;
 
 #if CONFIG_USE_AUDIO_PROCESSOR
 #include "processors/afe_audio_processor.h"
@@ -75,8 +81,7 @@ void AudioService::Initialize(AudioCodec* codec) {
             }
             return;
         }
-        if (barge_in_active_ && voice_detected_ && !preroll_flushed_) {
-            preroll_flushed_ = true;
+        if (barge_in_active_ && voice_detected_ && !preroll_flushed_.exchange(true)) {
             std::deque<std::vector<int16_t>> preroll;
             {
                 std::lock_guard<std::mutex> lock(preroll_mutex_);
@@ -407,16 +412,26 @@ void AudioService::OpusCodecTask() {
             task->timestamp = packet->timestamp;
             task->generation = packet->generation;
 
-            SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
-            if (opus_decoder_->Decode(std::move(packet->payload), task->pcm)) {
-                // Resample if the sample rate is different
-                if (opus_decoder_->sample_rate() != codec_->output_sample_rate()) {
-                    int target_size = output_resampler_.GetOutputSamples(task->pcm.size());
-                    std::vector<int16_t> resampled(target_size);
-                    output_resampler_.Process(task->pcm.data(), task->pcm.size(), resampled.data());
-                    task->pcm = std::move(resampled);
+            bool decoded = false;
+            {
+                // 与 ResetDecoder()/SetDecodeSampleRate() 互斥：避免另一线程重建
+                // opus_decoder_ 或 ResetState 时这里正在 Decode（空指针/UAF/状态错乱）。
+                // 注意：本锁必须在重新获取 audio_queue_mutex_ 之前释放，保持锁序为
+                // audio_queue_mutex_ -> decoder_mutex_，避免与 ResetDecoder() 死锁。
+                std::lock_guard<std::recursive_mutex> dec_lock(decoder_mutex_);
+                SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
+                if (opus_decoder_->Decode(std::move(packet->payload), task->pcm)) {
+                    // Resample if the sample rate is different
+                    if (opus_decoder_->sample_rate() != codec_->output_sample_rate()) {
+                        int target_size = output_resampler_.GetOutputSamples(task->pcm.size());
+                        std::vector<int16_t> resampled(target_size);
+                        output_resampler_.Process(task->pcm.data(), task->pcm.size(), resampled.data());
+                        task->pcm = std::move(resampled);
+                    }
+                    decoded = true;
                 }
-
+            }
+            if (decoded) {
                 lock.lock();
                 if (task->generation != 0 &&
                     task->generation !=
@@ -471,7 +486,9 @@ void AudioService::OpusCodecTask() {
 }
 
 void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
-    if (opus_decoder_->sample_rate() == sample_rate && opus_decoder_->duration_ms() == frame_duration) {
+    std::lock_guard<std::recursive_mutex> dec_lock(decoder_mutex_);
+    if (opus_decoder_ != nullptr && opus_decoder_->sample_rate() == sample_rate &&
+        opus_decoder_->duration_ms() == frame_duration) {
         return;
     }
 
@@ -589,68 +606,111 @@ bool AudioService::IsPlaybackPending() {
 
 void AudioService::SetBargeInVad(bool enable, std::function<void()> on_detected,
                                  bool flush_preroll) {
-    if (!wake_word_) {
-        return;
-    }
-    if (flush_preroll) {
-        for (auto& frame : wake_word_->TakeBargeInPreroll()) {
-            PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(frame));
+    std::vector<std::vector<int16_t>> preroll;
+    {
+        std::lock_guard<std::mutex> lock(wake_word_mutex_);
+        if (!wake_word_) {
+            return;
+        }
+        if (flush_preroll) {
+            preroll = wake_word_->TakeBargeInPreroll();
+        }
+        if (!enable) {
+            wake_word_->SetBargeInVadCallback(nullptr);
+        } else {
+            wake_word_->SetBargeInVadCallback([callback = std::move(on_detected)]() {
+                if (callback) {
+                    callback();
+                    return;
+                }
+                // 现有调用方（Application / OralScreen）都传 nullptr：
+                // 默认把“本地检测到打断”转成主事件循环的 MAIN_EVENT_BARGE_IN。
+                // 注意：该回调可能在唤醒词任务/音频输入任务中被调用，只能做非阻塞操作。
+                g_barge_in_pending.store(true, std::memory_order_relaxed);
+                Application* app = g_barge_in_app.load(std::memory_order_acquire);
+                if (app != nullptr) {
+                    xEventGroupSetBits(app->GetEventGroup(), MAIN_EVENT_BARGE_IN);
+                }
+            });
         }
     }
-    if (!enable) {
-        wake_word_->SetBargeInVadCallback(nullptr);
-        return;
+    // 入队可能阻塞等待编码队列，放在锁外，避免挡住唤醒词初始化/Feed。
+    for (auto& frame : preroll) {
+        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(frame));
     }
-    wake_word_->SetBargeInVadCallback([this, callback = std::move(on_detected)]() {
-        if (callback) {
-            callback();
-        }
-    });
 }
 
-
-void AudioService::PrewarmWakeWordEngine() {
+// 调用者必须持有 wake_word_mutex_。
+void AudioService::StartWakeWordInitTask() {
     if (wake_word_ == nullptr || wake_word_initialized_ || wake_word_init_pending_) {
         return;
     }
-    std::lock_guard<std::mutex> lock(wake_word_mutex_);
-    if (wake_word_initialized_ || wake_word_init_pending_) {
-        return;
-    }
     wake_word_init_pending_ = true;
-    xTaskCreate(
+    BaseType_t created = xTaskCreate(
         [](void* arg) {
             auto* self = static_cast<AudioService*>(arg);
             bool ok = false;
+            bool started = false;
             {
                 std::lock_guard<std::mutex> lk(self->wake_word_mutex_);
-                ok = self->wake_word_->Initialize(self->codec_, self->models_list_);
+                if (self->wake_word_) {
+                    ok = self->wake_word_->Initialize(self->codec_, self->models_list_);
+                }
                 if (ok) {
                     self->wake_word_initialized_ = true;
+                    // 预热/初始化期间可能收到过“开启检测”请求（EnableWakeWordDetection(true)），
+                    // 完成后统一在这里补 Start 并置运行位，避免请求丢失。
+                    if (self->wake_word_enable_requested_) {
+                        self->wake_word_->Start();
+                        xEventGroupSetBits(self->event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+                        started = true;
+                    }
                 }
+                self->wake_word_init_pending_ = false;
             }
-            self->wake_word_init_pending_ = false;
-            ESP_LOGI("AudioService", "wake word prewarm done ok=%d", ok ? 1 : 0);
+            ESP_LOGI(TAG, "wake word init done ok=%d started=%d", ok ? 1 : 0, started ? 1 : 0);
             vTaskDelete(nullptr);
         },
-        "ww_prewarm", 8192, this, 3, nullptr);
+        "ww_init", 8192, this, 3, nullptr);
+    if (created != pdPASS) {
+        wake_word_init_pending_ = false;
+        ESP_LOGE(TAG, "Failed to create wake word init task");
+    }
+}
+
+void AudioService::PrewarmWakeWordEngine() {
+    std::lock_guard<std::mutex> lock(wake_word_mutex_);
+    if (wake_word_ == nullptr || wake_word_initialized_ || wake_word_init_pending_) {
+        return;
+    }
+    ESP_LOGI(TAG, "Prewarming wake word engine");
+    StartWakeWordInitTask();
 }
 
 void AudioService::ClearBargeInPreroll() {
-    if (!wake_word_) {
-        return;
+    // 1) 唤醒词引擎自己的预录（AfeWakeWord/CustomWakeWord 的 wake_word_pcm_）
+    {
+        std::lock_guard<std::mutex> lock(wake_word_mutex_);
+        if (wake_word_) {
+            // TakeBargeInPreroll() 会把缓冲取空并返回；返回值直接丢弃，
+            // 避免打断瞬间那段开头音频被再次送进编码队列（ASR 会转两遍）。
+            (void)wake_word_->TakeBargeInPreroll();
+        }
     }
-    // TakeBargeInPreroll() 会把缓冲取空并返回；这里直接丢弃，
-    // 避免打断瞬间那段开头音频被再次送进编码队列（ASR 会转两遍）。
-    (void)wake_word_->TakeBargeInPreroll();
+    // 2) AudioService 自己的预录缓冲（门控上行时在 OnOutput 里缓存）——
+    //    原实现只清唤醒词侧的缓冲，这里必须一起清，否则打断后开头音频会重复上行。
+    std::lock_guard<std::mutex> lock(preroll_mutex_);
+    barge_in_preroll_.clear();
+    barge_in_preroll_samples_ = 0;
+    preroll_flushed_.store(false, std::memory_order_release);
 }
 
 void AudioService::EnableWakeWordDetection(bool enable) {
+    std::lock_guard<std::mutex> lock(wake_word_mutex_);
     if (!wake_word_) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(wake_word_mutex_);
     ESP_LOGI(TAG, "%s wake word detection (initialized=%d)",
              enable ? "Enabling" : "Disabling", wake_word_initialized_ ? 1 : 0);
     if (enable) {
@@ -658,33 +718,8 @@ void AudioService::EnableWakeWordDetection(bool enable) {
         if (!wake_word_initialized_) {
             // 初始化要加载模型（耗时且占用大），绝不能在界面线程同步做：
             // 否则界面直接冻住；失败还会让语音 UI 立刻回退（页面被卸载）。
-            // 这里改成后台任务初始化，完成后由它自己 Start。
-            if (!wake_word_init_pending_) {
-                wake_word_init_pending_ = true;
-                xTaskCreate(
-                    [](void* arg) {
-                        auto* self = static_cast<AudioService*>(arg);
-                        bool ok = false;
-                        {
-                            std::lock_guard<std::mutex> lk(self->wake_word_mutex_);
-                            ok = self->wake_word_->Initialize(self->codec_,
-                                                              self->models_list_);
-                            if (ok) {
-                                self->wake_word_initialized_ = true;
-                                // 初始化期间可能收到过“开启检测”请求，这里补上 Start
-                                if (self->wake_word_enable_requested_) {
-                                    self->wake_word_->Start();
-                                    xEventGroupSetBits(self->event_group_,
-                                                       AS_EVENT_WAKE_WORD_RUNNING);
-                                }
-                            }
-                        }
-                        self->wake_word_init_pending_ = false;
-                        ESP_LOGI("AudioService", "wake word init done ok=%d", ok ? 1 : 0);
-                        vTaskDelete(nullptr);
-                    },
-                    "ww_init", 8192, this, 3, nullptr);
-            }
+            // 这里改成后台任务初始化，完成后由它自己按 wake_word_enable_requested_ 补 Start。
+            StartWakeWordInitTask();
             return;
         }
         wake_word_->Start();
@@ -709,9 +744,8 @@ void AudioService::ReleaseWakeWordEngine() {
     std::lock_guard<std::mutex> lock(wake_word_mutex_);
     wake_word_->Stop();
     // 注意：这里刻意"只停不销毁"。
-    // 真机教训：销毁（Deinitialize）会释放 multinet 模型与编码任务栈，而编码任务
-    // 是每次唤醒时用这块静态栈临时创建的，若它还在跑就被释放，下一次进入页面重建
-    // 时必踩空 → 蓝屏。
+    // 真机教训：销毁（Deinitialize）会释放 multinet 模型，而唤醒/编码任务若还在跑
+    // 就可能踩已释放资源，下一次进入页面重建时必踩空 → 蓝屏。
     // 现策略：模型/引擎常驻（约 2.87MB PSRAM，只加载一次），进出页面只做 Stop/Start，
     // 既不会每次泄漏 2.87MB，也不会踩释放时机。
 }
@@ -722,7 +756,11 @@ void AudioService::EnableVoiceProcessing(bool enable, bool reset_decoder) {
         voice_detected_ = false;
         voice_active_until_us_ = 0;
         if (!audio_processor_initialized_) {
-            audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_);
+            if (!audio_processor_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_)) {
+                // 初始化失败时不置 initialized，保持"未运行"，避免上层把空实例当可用。
+                ESP_LOGE(TAG, "Failed to initialize audio processor, skip enabling voice processing");
+                return;
+            }
             audio_processor_initialized_ = true;
         }
         // 每次启动都同步回声保护偏好，避免仅首次 init 后 AEC 状态漂移
@@ -734,6 +772,13 @@ void AudioService::EnableVoiceProcessing(bool enable, bool reset_decoder) {
         }
         audio_input_need_warmup_ = true;
         audio_processor_->Start();
+        if (!audio_processor_->IsRunning()) {
+            // 例如 Deinitialize 超时后旧实例被销毁、Start 发现 AFE 为空直接返回：
+            // 不置 initialized，下一次 Enable 时会重新走 Initialize 重建。
+            ESP_LOGE(TAG, "Audio processor failed to start, will re-init next time");
+            audio_processor_initialized_ = false;
+            return;
+        }
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     } else {
         audio_processor_->Stop();
@@ -757,11 +802,12 @@ void AudioService::SetBargeInActive(bool active) {
     if (active) {
         voice_detected_ = false;
         voice_active_until_us_ = 0;
-        std::lock_guard<std::mutex> lock(preroll_mutex_);
-        barge_in_preroll_.clear();
-        barge_in_preroll_samples_ = 0;
-        preroll_flushed_ = false;
     }
+    // 进入/退出打断模式都清掉预录：退出时避免上一轮播放期缓存的音频在下次被打断时被补发。
+    std::lock_guard<std::mutex> lock(preroll_mutex_);
+    barge_in_preroll_.clear();
+    barge_in_preroll_samples_ = 0;
+    preroll_flushed_.store(false, std::memory_order_release);
 }
 
 void AudioService::EnableAudioTesting(bool enable) {
@@ -942,7 +988,14 @@ bool AudioService::IsIdle() {
 
 void AudioService::ResetDecoder() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    opus_decoder_->ResetState();
+    {
+        // 锁序固定为 audio_queue_mutex_ -> decoder_mutex_；OpusCodecTask 在解码期间
+        // 只持 decoder_mutex_，并在重新拿 audio_queue_mutex_ 前释放，故不会死锁。
+        std::lock_guard<std::recursive_mutex> dec_lock(decoder_mutex_);
+        if (opus_decoder_ != nullptr) {
+            opus_decoder_->ResetState();
+        }
+    }
     playback_generation_.fetch_add(1, std::memory_order_relaxed);
     timestamp_queue_.clear();
     audio_decode_queue_.clear();
@@ -994,6 +1047,7 @@ void AudioService::SetExternalPlayback(bool active) {
 }
 
 void AudioService::SetModelsList(srmodel_list_t* models_list) {
+    std::lock_guard<std::mutex> lock(wake_word_mutex_);
     models_list_ = models_list;
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4

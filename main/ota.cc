@@ -19,6 +19,9 @@
 #endif
 
 #include <cstring>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <vector>
 #include <sstream>
 #include <algorithm>
@@ -357,6 +360,10 @@ bool Ota::Upgrade(const std::string& firmware_url) {
         int ret = http->Read(buffer, sizeof(buffer));
         if (ret < 0) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", esp_err_to_name(ret));
+            if (update_handle != 0) {
+                esp_ota_abort(update_handle);
+                update_handle = 0;
+            }
             return false;
         }
 
@@ -379,6 +386,10 @@ bool Ota::Upgrade(const std::string& firmware_url) {
         if (!image_header_checked) {
             if (pending_len + ret > sizeof(pending_buf)) {
                 ESP_LOGE(TAG, "Pending buffer overflow: %u + %d", (unsigned)pending_len, ret);
+                if (update_handle != 0) {
+                    esp_ota_abort(update_handle);
+                    update_handle = 0;
+                }
                 return false;
             }
             memcpy(pending_buf + pending_len, buffer, ret);
@@ -419,6 +430,11 @@ bool Ota::Upgrade(const std::string& firmware_url) {
     }
     http->Close();
 
+    if (!image_header_checked) {
+        ESP_LOGE(TAG, "Firmware image header is incomplete");
+        return false;
+    }
+
     esp_err_t err = esp_ota_end(update_handle);
     if (err != ESP_OK) {
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
@@ -455,7 +471,22 @@ std::vector<int> Ota::ParseVersion(const std::string& version) {
     std::string segment;
     
     while (std::getline(ss, segment, '.')) {
-        versionNumbers.push_back(std::stoi(segment));
+        // 用 strtol 并校验整段；非数字/空段直接返回空列表，
+        // 避免 std::stoi 抛异常导致 abort。
+        if (segment.empty()) {
+            ESP_LOGW(TAG, "Invalid empty version segment in '%s'", version.c_str());
+            return {};
+        }
+        errno = 0;
+        char* end = nullptr;
+        const long value = strtol(segment.c_str(), &end, 10);
+        if (errno != 0 || end == segment.c_str() || *end != '\0' ||
+            value < 0 || value > INT_MAX) {
+            ESP_LOGW(TAG, "Invalid version segment '%s' in '%s'",
+                     segment.c_str(), version.c_str());
+            return {};
+        }
+        versionNumbers.push_back(static_cast<int>(value));
     }
     
     return versionNumbers;

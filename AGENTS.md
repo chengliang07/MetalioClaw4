@@ -19,8 +19,9 @@
 ## ESP32-P4 local flashing
 
 - Preferred local flash command uses the verified venv Python (see "Verified local build" below); `uvx esptool` still works. Do not invent other Python paths.
-- Example:
-  `& 'C:\Users\shuocheng\.local\bin\uvx.exe' esptool --chip esp32p4 --port COM12 --baud 921600 write_flash 0x0 <merged-binary.bin>`
+- Daily flashing writes **only the app partition at 0x400000**:
+  `& 'C:\Users\shuocheng\.local\bin\uvx.exe' esptool --chip esp32p4 --port COM12 --baud 921600 write_flash 0x400000 build/xiaozhi.bin`
+- A merged image at `0x0` is **factory/recovery only and erases NVS** (WiFi credentials and all settings); never use it for daily flashing. See "烧录方式" below.
 - `C:\Users\shuocheng\.local\bin\esptool.exe` is a broken uv trampoline and must not be used.
 
 ## Firmware build policy
@@ -107,6 +108,9 @@
 
 - 该脚本强制执行固定动作：扫描四个分支 → 合并 → **校验每个分支 HEAD 都是 main 祖先**
   → 编译 → 只写 app（资源/模型变更时追加）→ 推送。
+- 只能在主仓库（`E:\09-Soft_DEV\metalio-claw4`）的 `main` 分支运行；模块 worktree/`feat/*` 会被拒绝。
+- `scripts/flash-device.ps1` 只是主窗口的薄封装：抢锁后转调 `scripts/flash-all.ps1`（默认 app-only，不再写 `@flash_args` 全部分区）。
+- `scripts/parallel/flash.ps1` 的 `-Mode merged`（0x0 整包）仅产线/救砖可用，必须显式加 `-AllowEraseNvs`；否则直接拒绝。
 - 校验不通过会直接拒绝烧录，避免"只烧自己的改动"。
 - 2026-11-30 教训：调试闹钟期间为图快连续几轮"改完立即烧"，漏掉 oral 2 个、
   pet 3 个提交，设备上跑的不是最新代码。

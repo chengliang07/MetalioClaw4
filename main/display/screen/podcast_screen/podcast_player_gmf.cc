@@ -499,21 +499,24 @@ void PodcastStopTask(void* data) {
     DeleteCurrentPsramTask();
 }
 
-void DetachCurrentPlayback() {
-    esp_asp_handle_t old_player = nullptr;
-    {
-        std::lock_guard<std::mutex> life_lock(s_lifecycle_mutex);
-        std::lock_guard<std::mutex> lock(s_player_mutex);
-        s_generation.fetch_add(1, std::memory_order_acq_rel);
-        old_player = s_player;
-        s_player = nullptr;
-        s_output_enabled.store(false, std::memory_order_release);
-        s_output_generation.store(0, std::memory_order_release);
-        AbortAndClearHttpIo();
-        if (old_player != nullptr) {
-            s_pending_stop_player = old_player;
-        }
+// 调用方必须同时持有 s_lifecycle_mutex 与 s_player_mutex。
+// 把「摘除旧播放器 + 推进 generation + 记录 pending stop」放在同一临界区，
+// 保证 detach 与 generation 递增原子，Start/Stop 并发时顺序不会被颠倒。
+esp_asp_handle_t DetachCurrentPlaybackLocked() {
+    s_generation.fetch_add(1, std::memory_order_acq_rel);
+    esp_asp_handle_t old_player = s_player;
+    s_player = nullptr;
+    s_output_enabled.store(false, std::memory_order_release);
+    s_output_generation.store(0, std::memory_order_release);
+    AbortAndClearHttpIo();
+    if (old_player != nullptr) {
+        s_pending_stop_player = old_player;
     }
+    return old_player;
+}
+
+// 在锁外启动旧播放器的后台 stop（或同步兜底）。
+void StopDetachedPlayer(esp_asp_handle_t old_player) {
     if (old_player == nullptr) {
         return;
     }
@@ -528,8 +531,19 @@ void DetachCurrentPlayback() {
         std::lock_guard<std::mutex> lock(s_lifecycle_mutex);
         if (s_pending_stop_player == old_player) {
             s_pending_stop_player = nullptr;
+            s_stop_cv.notify_all();
         }
     }
+}
+
+void DetachCurrentPlayback() {
+    esp_asp_handle_t old_player = nullptr;
+    {
+        std::lock_guard<std::mutex> life_lock(s_lifecycle_mutex);
+        std::lock_guard<std::mutex> lock(s_player_mutex);
+        old_player = DetachCurrentPlaybackLocked();
+    }
+    StopDetachedPlayer(old_player);
 }
 
 // stop 卡住超时时不能把 player + player_ctx 丢在原地（每次泄漏一整套管线，
@@ -1303,10 +1317,29 @@ static bool StartInternal(const std::string& url, std::string& error,
         return false;
     }
 
-    DetachCurrentPlayback();
+    // detach 旧播放器、推进 generation、建新播放任务放在同一临界区：
+    // 之前 detach 与 generation 递增分属两段（中间释放锁），并发的 Start/Stop
+    // 可能交错，导致后发起的请求拿到更小的 generation。
     bool create_failed = false;
+    bool stop_spawn_failed = false;
+    esp_asp_handle_t old_player = nullptr;
     {
+        std::lock_guard<std::mutex> life_lock(s_lifecycle_mutex);
         std::lock_guard<std::mutex> lock(s_player_mutex);
+        old_player = DetachCurrentPlaybackLocked();
+        // 先排旧播放器的后台 stop，再建新播放任务：保证新 start 任务看到的
+        // pending_stop_player 会被尽快清掉（否则极端调度下会带着旧 stop 起播）。
+        if (old_player != nullptr) {
+            TimingLog(s_generation.load(std::memory_order_relaxed),
+                      "detach_old");
+            HeapLog("detach");
+            auto* stop_arg = new StopArg{old_player};
+            if (CreatePsramTask(PodcastStopTask, "podcast_stop", 4096,
+                                stop_arg, 4, nullptr) != pdPASS) {
+                delete stop_arg;
+                stop_spawn_failed = true;
+            }
+        }
         const uint32_t generation =
             s_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         s_prepare_play.store(false, std::memory_order_release);
@@ -1346,6 +1379,15 @@ static bool StartInternal(const std::string& url, std::string& error,
             error = "创建播放任务失败";
             create_failed = true;
             s_prepare_mode.store(false, std::memory_order_release);
+        }
+    }
+    if (stop_spawn_failed) {
+        // 极少见：任务创建失败时退回同步停止，保证不会有两个声音同时播放。
+        esp_audio_simple_player_stop(old_player);
+        std::lock_guard<std::mutex> lock(s_lifecycle_mutex);
+        if (s_pending_stop_player == old_player) {
+            s_pending_stop_player = nullptr;
+            s_stop_cv.notify_all();
         }
     }
     return !create_failed;

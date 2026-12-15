@@ -1,16 +1,15 @@
 ﻿# 在任意 worktree 里编译：自动设置 IDF 环境并启用 ccache。
 #
 # 用法：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scriptsuild.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scriptsuild.ps1 -Clean
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Clean
 #
 # ccache 缓存目录：D:\Espressif\ccache-cache（多个 worktree 共用，跨目录命中）
 #
-# 关于 CMake 重配置：
-#   固件里的提交号（APP_GIT_COMMIT）是在 CMake 配置阶段执行 git rev-parse 写进去的，
-#   增量编译不会刷新它，导致设备启动日志一直显示旧提交号（2026-12-01 因此误判"改动没烧上去"）。
-#   但每次都重跑配置会让编译从约 1 分钟变成 5~15 分钟，所以只在 HEAD 变化时重配置；
-#   其他配置变更（sdkconfig 等）由 ninja 自身依赖规则触发重配置。
+# 关于提交号：
+#   固件里的提交号（APP_GIT_COMMIT）由 main/git_info.cmake 在编译时生成并写入头文件，
+#   只在 git HEAD/分支 ref 变化时才重跑生成脚本（见 main/CMakeLists.txt）；
+#   普通增量编译不会重新配置，也不会因此重编整个工程。
 
 param(
     [switch]$Clean
@@ -22,11 +21,57 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $python = 'D:\Espressif\tools\python\v5.5.6\venv\Scripts\python.exe'
 $idfPy = Join-Path $env:IDF_PATH 'tools\idf.py'
 
+function Get-SdkconfigMap {
+    param([string]$Path)
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $map }
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        if ($line -match '^(CONFIG_[A-Za-z0-9_]+)=(.*)$') {
+            $map[$Matches[1]] = $Matches[2].Trim()
+        } elseif ($line -match '^# (CONFIG_[A-Za-z0-9_]+) is not set$') {
+            $map[$Matches[1]] = 'n'
+        }
+    }
+    return $map
+}
+
+# 对比本地 sdkconfig 与 sdkconfig.defaults：只提示，不自动覆盖本地文件。
+# 本地手改（例如 TCP 缓冲 32K）不会进 CI/发布包；漏改 defaults 会让本地与发布不一致。
+function Show-SdkconfigDrift {
+    $defaultsPath = Join-Path $repoRoot 'sdkconfig.defaults'
+    $localPath = Join-Path $repoRoot 'sdkconfig'
+    if (-not (Test-Path -LiteralPath $defaultsPath -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) {
+        Write-Host '[build] local sdkconfig not found; it will be generated from sdkconfig.defaults.' -ForegroundColor DarkGray
+        return
+    }
+    $defaults = Get-SdkconfigMap $defaultsPath
+    $local = Get-SdkconfigMap $localPath
+    $drift = @()
+    foreach ($key in ($defaults.Keys | Sort-Object)) {
+        $defaultVal = [string]$defaults[$key]
+        if ($local.ContainsKey($key)) { $localVal = [string]$local[$key] } else { $localVal = '<missing>' }
+        if ($defaultVal -ne $localVal) {
+            $drift += [pscustomobject]@{ Key = $key; Defaults = $defaultVal; Local = $localVal }
+        }
+    }
+    if ($drift.Count -eq 0) { return }
+    Write-Host ''
+    Write-Host ("[build] WARNING: local sdkconfig differs from sdkconfig.defaults in {0} key(s):" -f $drift.Count) -ForegroundColor Yellow
+    $drift | ForEach-Object {
+        Write-Host ("  {0}: defaults={1}  local={2}" -f $_.Key, $_.Defaults, $_.Local) -ForegroundColor Yellow
+    }
+    Write-Host '[build] Local sdkconfig is NOT overwritten. CI/release builds use sdkconfig.defaults only.' -ForegroundColor Yellow
+    Write-Host '[build] Sync the intended value into sdkconfig.defaults, or move/delete local sdkconfig to regenerate it.' -ForegroundColor Yellow
+    Write-Host ''
+}
+
 Push-Location $repoRoot
 try {
     $rev = (git rev-parse --short HEAD) 2>$null
     Write-Host "[build] $repoRoot @ $rev" -ForegroundColor Cyan
 
+    Show-SdkconfigDrift
 
     if ($Clean) {
         Write-Host '[build] 清理构建目录...' -ForegroundColor Yellow

@@ -3,9 +3,11 @@
 #include "i18n.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -68,6 +70,8 @@ constexpr size_t kMaxPasswordLen = 64;
 constexpr EventBits_t kBitScanDone     = BIT0;
 constexpr EventBits_t kBitConnected    = BIT1;
 constexpr EventBits_t kBitDisconnected = BIT2;
+// 页面卸载时置位：让仍在等待扫描 / 连接结果的后台任务立刻醒来并放弃。
+constexpr EventBits_t kBitCancel       = BIT3;
 
 // ---------------------------------------------------------------------------
 // 数据
@@ -119,10 +123,25 @@ struct UiState {
 UiState s_ui;
 
 std::vector<ApItem>  s_scan_results;
-bool                 s_screen_active = false;
-bool                 s_wifi_initialized = false;
+// s_scan_results / s_scan_in_progress 会被扫描任务（写）和 LVGL 线程（读）同时访问，
+// 统一由 s_scan_mutex 保护；UI 侧先在锁内拷一份快照，渲染时不持锁。
+std::mutex           s_scan_mutex;
 bool                 s_scan_in_progress = false;
-bool                 s_connect_in_progress = false;
+std::atomic<bool>    s_screen_active{false};
+std::atomic<bool>    s_wifi_initialized{false};
+std::atomic<bool>    s_connect_in_progress{false};
+// 页面实例代号：每次 Create / 卸载都会递增。后台任务在启动时记下自己的 session，
+// 写结果、回 UI 前都要求 session 仍然一致，避免旧页面结果落到新页面上。
+std::atomic<uint32_t> s_page_session{0};
+// 扫描 / 连接任务句柄 + 所属 session：卸载时要等这些任务退出后再拆 WiFi 栈。
+std::mutex           s_task_mutex;
+TaskHandle_t         s_scan_task_handle = nullptr;
+TaskHandle_t         s_connect_task_handle = nullptr;
+// 串行化 WiFi 栈 init / teardown（scan 任务与卸载 worker 都可能操作）。
+std::mutex           s_wifi_mutex;
+// SsidManager 内部没有锁：页面上的读写分散在 LVGL 线程与后台任务（连接成功 /
+// 删除 / 设为默认），用这把锁把对它的访问串起来，避免 vector/string 并发读写。
+std::mutex           s_ssid_mutex;
 std::string          s_pending_ssid;        // 当前正在弹键盘 / 连接的 SSID
 wifi_auth_mode_t     s_pending_authmode = WIFI_AUTH_OPEN;
 
@@ -184,6 +203,41 @@ void schedule_network_switch(int target_type);
 void refresh_sim_slot_ui();
 void open_sim_switching_popup(int target_slot);
 void schedule_sim_slot_query();
+void schedule_wifi_teardown();
+
+uint32_t CurrentSession() {
+    return s_page_session.load(std::memory_order_acquire);
+}
+
+// 页面实例仍有效：页面处于 active 且 session 未被卸载/重建推进。
+bool IsSessionCurrent(uint32_t session) {
+    return s_screen_active.load(std::memory_order_acquire) &&
+           session == CurrentSession();
+}
+
+// 仅比较 session：卸载后 active 先置 false，两者任一变化都视为已取消。
+bool IsSessionValid(uint32_t session) {
+    return session == CurrentSession();
+}
+
+bool ScanInProgress() {
+    std::lock_guard<std::mutex> lock(s_scan_mutex);
+    return s_scan_in_progress;
+}
+
+std::vector<ApItem> SnapshotScanResults(bool* in_progress) {
+    std::lock_guard<std::mutex> lock(s_scan_mutex);
+    if (in_progress != nullptr) {
+        *in_progress = s_scan_in_progress;
+    }
+    return s_scan_results;
+}
+
+void ClearScanResults() {
+    std::lock_guard<std::mutex> lock(s_scan_mutex);
+    s_scan_results.clear();
+    s_scan_in_progress = false;
+}
 
 // ---------------------------------------------------------------------------
 // 工具
@@ -451,8 +505,9 @@ void wifi_evt_handler(void* /*arg*/, esp_event_base_t base, int32_t id,
 
 // 初始化我们自己的 STA 栈。如果设备处于 WiFi 模式（WifiStation 已经在跑），
 // 先把它停掉避免事件回调互相打架。返回是否成功。
-bool wifi_init_for_screen() {
-    if (s_wifi_initialized) return true;
+// 调用方必须持有 s_wifi_mutex。
+bool wifi_init_for_screen_locked() {
+    if (s_wifi_initialized.load(std::memory_order_acquire)) return true;
 
     // 判断当前 wifi 栈是否已经在跑。esp_wifi_get_mode 在未初始化时会返回
     // ESP_ERR_WIFI_NOT_INIT —— 那种情况下我们不能调用 WifiStation::Stop()
@@ -506,13 +561,14 @@ bool wifi_init_for_screen() {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    s_wifi_initialized = true;
+    s_wifi_initialized.store(true, std::memory_order_release);
     ESP_LOGI(TAG, "wifi stack initialized for screen");
     return true;
 }
 
-void wifi_teardown_for_screen() {
-    if (!s_wifi_initialized) return;
+// 调用方必须持有 s_wifi_mutex；只在实际卸载（页面不再 active）时调用。
+void wifi_teardown_for_screen_locked() {
+    if (!s_wifi_initialized.load(std::memory_order_acquire)) return;
     esp_wifi_scan_stop();
     esp_wifi_disconnect();
 
@@ -530,7 +586,7 @@ void wifi_teardown_for_screen() {
         esp_netif_destroy(s_netif);
         s_netif = nullptr;
     }
-    s_wifi_initialized = false;
+    s_wifi_initialized.store(false, std::memory_order_release);
     ESP_LOGI(TAG, "wifi stack torn down");
 
     // 只有进入页面前 WifiStation 在跑时（即 WiFi 模式）才恢复它；ML307
@@ -541,11 +597,123 @@ void wifi_teardown_for_screen() {
     s_wifi_station_was_active = false;
 }
 
+// 等扫描 / 连接任务都退出（句柄由任务自己在退出前清空）。
+bool WaitForWifiTasksIdle(uint32_t timeout_ms) {
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    while (true) {
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lock(s_task_mutex);
+            busy = (s_scan_task_handle != nullptr) ||
+                   (s_connect_task_handle != nullptr);
+        }
+        if (!busy) return true;
+        if (xTaskGetTickCount() >= deadline) return false;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// 卸载时在后台拆 WiFi 栈：esp_wifi_stop/deinit + WifiStation::Start 都要几百毫秒，
+// 放 LVGL 线程会卡住页面切换。若等待期间用户又进了网络页，则放弃本次 teardown，
+// 把现有 WiFi 栈留给新页面复用（下次卸载再拆）。
+void wifi_teardown_task(void* /*arg*/) {
+    if (s_screen_active.load(std::memory_order_acquire)) {
+        ESP_LOGI(TAG, "wifi teardown skipped: new page active");
+        vTaskDelete(nullptr);
+        return;
+    }
+    bool skipped = false;
+    bool torn_down = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (s_screen_active.load(std::memory_order_acquire)) {
+            skipped = true;
+            break;
+        }
+        if (!WaitForWifiTasksIdle(3000)) {
+            ESP_LOGE(TAG,
+                     "wifi teardown skipped: background wifi task still running");
+            skipped = true;
+            break;
+        }
+        std::unique_lock<std::mutex> lock(s_wifi_mutex);
+        if (s_screen_active.load(std::memory_order_acquire)) {
+            skipped = true;
+            break;
+        }
+        // 拿锁后再确认一次：避免「等待期间页面刚卸载、新任务刚启动」的窗口里
+        // 把新任务正在使用的 WiFi 栈拆掉。
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> task_lock(s_task_mutex);
+            busy = (s_scan_task_handle != nullptr) ||
+                   (s_connect_task_handle != nullptr);
+        }
+        if (busy) {
+            lock.unlock();
+            continue;
+        }
+        wifi_teardown_for_screen_locked();
+        torn_down = true;
+        break;
+    }
+    if (skipped) {
+        ESP_LOGI(TAG, "wifi teardown skipped: new page active or tasks pending");
+    } else if (!torn_down) {
+        ESP_LOGW(TAG, "wifi teardown deferred: tasks still pending");
+    }
+    vTaskDelete(nullptr);
+}
+
+void schedule_wifi_teardown() {
+    if (!s_wifi_initialized.load(std::memory_order_acquire)) return;
+    if (xTaskCreate(wifi_teardown_task, "wifi_teardown", 4096, nullptr, 4,
+                    nullptr) != pdPASS) {
+        // 任务创建失败时保持现状（不阻塞 LVGL）；下次进页会复用现有栈，
+        // 此处只记录错误，避免在 LVGL 线程里同步做 teardown 造成卡顿。
+        ESP_LOGE(TAG, "xTaskCreate(wifi_teardown) failed");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 扫描任务
 // ---------------------------------------------------------------------------
-void scan_task(void* /*arg*/) {
-    s_scan_in_progress = true;
+struct ScanCtx {
+    uint32_t session = 0;
+};
+
+// 清掉自己的任务句柄；只有仍属于当前页面时才复位扫描中标记，
+// 避免旧任务退出时把新页面的扫描状态清掉。
+void FinishScanTask(uint32_t session) {
+    {
+        std::lock_guard<std::mutex> lock(s_task_mutex);
+        if (s_scan_task_handle == xTaskGetCurrentTaskHandle()) {
+            s_scan_task_handle = nullptr;
+        }
+    }
+    if (IsSessionValid(session)) {
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        s_scan_in_progress = false;
+    }
+    vTaskDelete(nullptr);
+}
+
+void scan_task(void* arg) {
+    auto* ctx = static_cast<ScanCtx*>(arg);
+    const uint32_t session = ctx != nullptr ? ctx->session : 0;
+    delete ctx;
+
+    {
+        std::lock_guard<std::mutex> lock(s_task_mutex);
+        s_scan_task_handle = xTaskGetCurrentTaskHandle();
+    }
+    if (!IsSessionValid(session)) {
+        FinishScanTask(session);
+        return;
+    }
+    // 每次扫描开始清掉上一轮遗留的取消位。
+    if (s_evt_group != nullptr) {
+        xEventGroupClearBits(s_evt_group, kBitCancel);
+    }
     post_scan_btn_enabled(false);
     post_nearby_spinner(true);
     // 扫描开始：触发一次列表重建，让 rebuild_nearby_list_now() 看到
@@ -553,24 +721,62 @@ void scan_task(void* /*arg*/) {
     // 只留 spinner 单独转。
     refresh_nearby_list();
 
+    // 收尾：先复位扫描中标记，再刷新 UI（0 结果时提示语才能画出来）。
+    // 页面已经卸载 / 被新页面替代时不碰新页面 UI。
+    auto end_ui = [&](const char* status_text, uint32_t color) {
+        if (!IsSessionValid(session)) return;
+        {
+            std::lock_guard<std::mutex> lock(s_scan_mutex);
+            s_scan_in_progress = false;
+        }
+        if (status_text != nullptr) {
+            post_status(status_text, color);
+        }
+        refresh_nearby_list();
+        post_nearby_spinner(false);
+        post_scan_btn_enabled(true);
+    };
+
     // 首次进入页面时 wifi 栈还没初始化，放到 task 内部完成，避免阻塞 LVGL
     // 线程导致 "点开 app 卡几秒才看到页面" 的体验问题。
-    if (!s_wifi_initialized) {
-        post_status(I18n::T("正在初始化 WiFi…"), kColorScanning);
-        if (!wifi_init_for_screen()) {
-            post_status(I18n::T("WiFi 初始化失败"), kColorError);
-            s_scan_in_progress = false;
-            refresh_nearby_list();      // 把「未发现网络…」提示画回来
-            post_nearby_spinner(false);
-            post_scan_btn_enabled(true);
-            vTaskDelete(nullptr);
-            return;
+    // 无论是否已初始化都要先拿 s_wifi_mutex：若上一页的 teardown worker 正在
+    // deinit，必须等它拆完/放弃后再判断，不能读到旧的 s_wifi_initialized 就直接扫描。
+    bool init_ok = true;
+    bool init_cancelled = false;
+    {
+        std::lock_guard<std::mutex> lock(s_wifi_mutex);
+        if (!IsSessionValid(session)) {
+            init_cancelled = true;
+        } else if (!s_wifi_initialized.load(std::memory_order_acquire)) {
+            post_status(I18n::T("正在初始化 WiFi…"), kColorScanning);
+            init_ok = wifi_init_for_screen_locked();
         }
+    }
+    if (init_cancelled) {
+        FinishScanTask(session);
+        return;
+    }
+    if (!init_ok) {
+        end_ui(I18n::T("WiFi 初始化失败"), kColorError);
+        FinishScanTask(session);
+        return;
+    }
+    if (!IsSessionValid(session)) {
+        // 极端时序：本任务初始化 WiFi 期间页面被卸载，卸载时 s_wifi_initialized
+        // 还是 false 没有排 teardown。这里补排一次，避免 WiFi 栈无人回收。
+        schedule_wifi_teardown();
+        FinishScanTask(session);
+        return;
     }
 
     post_status(I18n::T("正在扫描附近 WiFi…"), kColorScanning);
 
-    xEventGroupClearBits(s_evt_group, kBitScanDone);
+    if (s_evt_group == nullptr) {
+        end_ui(I18n::T("WiFi 初始化失败"), kColorError);
+        FinishScanTask(session);
+        return;
+    }
+    xEventGroupClearBits(s_evt_group, kBitScanDone | kBitCancel);
 
     wifi_scan_config_t cfg = {};
     cfg.show_hidden = false;
@@ -579,24 +785,38 @@ void scan_task(void* /*arg*/) {
         ESP_LOGE(TAG, "esp_wifi_scan_start failed: %d", err);
         char buf[64];
         snprintf(buf, sizeof(buf), I18n::T("启动扫描失败 (err=%d)"), err);
-        post_status(buf, kColorError);
-        s_scan_in_progress = false;
-        refresh_nearby_list();
-        post_nearby_spinner(false);
-        post_scan_btn_enabled(true);
-        vTaskDelete(nullptr);
+        end_ui(buf, kColorError);
+        FinishScanTask(session);
         return;
     }
 
-    auto bits = xEventGroupWaitBits(s_evt_group, kBitScanDone, pdTRUE, pdTRUE,
-                                    pdMS_TO_TICKS(15000));
-    if (!(bits & kBitScanDone)) {
-        post_status(I18n::T("扫描超时"), kColorError);
-        s_scan_in_progress = false;
-        refresh_nearby_list();
-        post_nearby_spinner(false);
-        post_scan_btn_enabled(true);
-        vTaskDelete(nullptr);
+    // 分片等待：每 200ms 检查一次 session / 取消位，卸载后最多 200ms 内退出。
+    bool scan_done = false;
+    bool cancelled = false;
+    for (int i = 0; i < 75; ++i) {
+        if (!IsSessionValid(session)) {
+            cancelled = true;
+            break;
+        }
+        EventBits_t bits = xEventGroupWaitBits(
+            s_evt_group, kBitScanDone | kBitCancel, pdTRUE, pdFALSE,
+            pdMS_TO_TICKS(200));
+        if (bits & kBitScanDone) {
+            scan_done = true;
+            break;
+        }
+        if (bits & kBitCancel) {
+            cancelled = true;
+            break;
+        }
+    }
+    if (cancelled || !IsSessionValid(session)) {
+        FinishScanTask(session);
+        return;
+    }
+    if (!scan_done) {
+        end_ui(I18n::T("扫描超时"), kColorError);
+        FinishScanTask(session);
         return;
     }
 
@@ -617,14 +837,14 @@ void scan_task(void* /*arg*/) {
                   return a.rssi > b.rssi;
               });
 
-    // 去重（同名只保留信号最强的）
-    s_scan_results.clear();
-    s_scan_results.reserve(records.size());
+    // 去重（同名只保留信号最强的），先写局部 vector，最后在锁内整体替换。
+    std::vector<ApItem> results;
+    results.reserve(records.size());
     for (auto& r : records) {
         const char* ssid = reinterpret_cast<const char*>(r.ssid);
         if (ssid[0] == '\0') continue;
         bool dup = false;
-        for (auto& existing : s_scan_results) {
+        for (auto& existing : results) {
             if (existing.ssid == ssid) { dup = true; break; }
         }
         if (dup) continue;
@@ -632,34 +852,62 @@ void scan_task(void* /*arg*/) {
         it.ssid = ssid;
         it.rssi = r.rssi;
         it.authmode = r.authmode;
-        s_scan_results.push_back(std::move(it));
+        results.push_back(std::move(it));
+    }
+
+    size_t result_count = results.size();
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        if (IsSessionValid(session)) {
+            s_scan_results = std::move(results);
+            s_scan_in_progress = false;
+            committed = true;
+        }
+    }
+    // 结果还没落地页面就切走了：直接丢弃，不写新页面状态。
+    if (!committed) {
+        FinishScanTask(session);
+        return;
     }
 
     char status[64];
     snprintf(status, sizeof(status), I18n::T("扫描完成，共 %d 个网络"),
-             static_cast<int>(s_scan_results.size()));
+             static_cast<int>(result_count));
+    // 关键顺序：s_scan_in_progress 已在锁内先置 false，再 refresh，避免 0 结果
+    // 场景下 rebuild 看到「扫描中」而留下一片空白。
     post_status(status, kColorSuccess);
-
-    // 关键顺序：先把 s_scan_in_progress 置 false，再 refresh_nearby_list()。
-    // refresh_nearby_list 是 async，跑到 LVGL 那边时如果 flag 还是 true，
-    // 在 0 结果场景下会因「扫描中不画提示」而留下一片空白。
-    s_scan_in_progress = false;
     refresh_nearby_list();
     post_nearby_spinner(false);
     post_scan_btn_enabled(true);
-    vTaskDelete(nullptr);
+    FinishScanTask(session);
 }
 
 void schedule_scan() {
-    if (s_scan_in_progress) {
+    if (ScanInProgress()) {
         ESP_LOGW(TAG, "scan already in progress");
         return;
     }
-    if (s_connect_in_progress) {
+    if (s_connect_in_progress.load(std::memory_order_acquire)) {
         post_status(I18n::T("正在连接，请稍后再扫描"), kColorScanning);
         return;
     }
-    if (xTaskCreate(scan_task, "wifi_scan", 4096, nullptr, 5, nullptr) != pdPASS) {
+    const uint32_t session = CurrentSession();
+    {
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        if (s_scan_in_progress) {
+            return;
+        }
+        // 先置位再建任务：避免任务还没跑起来时连点触发第二个扫描任务。
+        s_scan_in_progress = true;
+    }
+    auto* ctx = new ScanCtx{session};
+    if (xTaskCreate(scan_task, "wifi_scan", 4096, ctx, 5, nullptr) != pdPASS) {
+        delete ctx;
+        {
+            std::lock_guard<std::mutex> lock(s_scan_mutex);
+            s_scan_in_progress = false;
+        }
         post_status(I18n::T("无法启动扫描任务"), kColorError);
     }
 }
@@ -670,10 +918,37 @@ void schedule_scan() {
 struct ConnectCtx {
     std::string ssid;
     std::string password;
+    uint32_t session = 0;
 };
+
+void FinishConnectTask(ConnectCtx* ctx) {
+    const uint32_t session = ctx != nullptr ? ctx->session : 0;
+    {
+        std::lock_guard<std::mutex> lock(s_task_mutex);
+        if (s_connect_task_handle == xTaskGetCurrentTaskHandle()) {
+            s_connect_task_handle = nullptr;
+        }
+    }
+    // 只有仍属于当前页面时才复位「连接中」，避免旧任务清掉新页面的状态。
+    if (IsSessionValid(session)) {
+        s_connect_in_progress.store(false, std::memory_order_release);
+    }
+    delete ctx;
+    vTaskDelete(nullptr);
+}
 
 void connect_task(void* arg) {
     auto* ctx = static_cast<ConnectCtx*>(arg);
+    const uint32_t session = ctx->session;
+    {
+        std::lock_guard<std::mutex> lock(s_task_mutex);
+        s_connect_task_handle = xTaskGetCurrentTaskHandle();
+    }
+    auto alive = [session]() { return IsSessionValid(session); };
+    if (!alive()) {
+        FinishConnectTask(ctx);
+        return;
+    }
 
     char buf[128];
     snprintf(buf, sizeof(buf), I18n::T("正在连接 %s …"), ctx->ssid.c_str());
@@ -686,6 +961,11 @@ void connect_task(void* arg) {
     // esp_wifi_set_config / esp_wifi_connect 会被驱动拒绝。给 STA 状态机
     // 足够时间完成 scan_stop + disconnect，避免删掉旧网络后首次连接失败。
     vTaskDelay(pdMS_TO_TICKS(800));
+    // 页面卸载（session 失效）时不继续写配置 / 连网，WiFi 栈交给卸载 worker 拆。
+    if (!alive()) {
+        FinishConnectTask(ctx);
+        return;
+    }
 
     wifi_config_t wc = {};
     strlcpy(reinterpret_cast<char*>(wc.sta.ssid), ctx->ssid.c_str(), 32);
@@ -693,17 +973,26 @@ void connect_task(void* arg) {
     wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wc.sta.failure_retry_cnt = 1;
 
-    xEventGroupClearBits(s_evt_group, kBitConnected | kBitDisconnected);
+    if (s_evt_group == nullptr) {
+        if (alive()) {
+            post_status(I18n::T("WiFi 初始化失败"), kColorError);
+            post_show_failure(I18n::T("连接失败"), I18n::T("WiFi 初始化失败"));
+        }
+        FinishConnectTask(ctx);
+        return;
+    }
+    xEventGroupClearBits(s_evt_group,
+                         kBitConnected | kBitDisconnected | kBitCancel);
     s_last_disconnect_reason = 0;
 
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
     if (err != ESP_OK) {
         snprintf(buf, sizeof(buf), I18n::T("set_config 失败 (err=%d)"), err);
-        post_status(buf, kColorError);
-        post_show_failure(I18n::T("连接失败"), buf);
-        s_connect_in_progress = false;
-        delete ctx;
-        vTaskDelete(nullptr);
+        if (alive()) {
+            post_status(buf, kColorError);
+            post_show_failure(I18n::T("连接失败"), buf);
+        }
+        FinishConnectTask(ctx);
         return;
     }
 
@@ -715,33 +1004,66 @@ void connect_task(void* arg) {
     }
     if (err != ESP_OK) {
         snprintf(buf, sizeof(buf), I18n::T("esp_wifi_connect 失败 (err=%d)"), err);
-        post_status(buf, kColorError);
-        post_show_failure(I18n::T("连接失败"), buf);
-        s_connect_in_progress = false;
-        delete ctx;
-        vTaskDelete(nullptr);
+        if (alive()) {
+            post_status(buf, kColorError);
+            post_show_failure(I18n::T("连接失败"), buf);
+        }
+        FinishConnectTask(ctx);
         return;
     }
 
-    // 等待 15 秒看是否拿到 IP 或被断开
-    auto bits = xEventGroupWaitBits(s_evt_group,
-                                    kBitConnected | kBitDisconnected, pdTRUE,
-                                    pdFALSE, pdMS_TO_TICKS(15000));
+    // 等待 15 秒看是否拿到 IP 或被断开；每 200ms 检查一次 session，卸载后尽快退出。
+    bool connected = false;
+    bool disconnected = false;
+    bool cancelled = false;
+    for (int i = 0; i < 75; ++i) {
+        if (!alive()) {
+            cancelled = true;
+            break;
+        }
+        EventBits_t bits = xEventGroupWaitBits(
+            s_evt_group, kBitConnected | kBitDisconnected | kBitCancel, pdTRUE,
+            pdFALSE, pdMS_TO_TICKS(200));
+        if (bits & kBitConnected) {
+            connected = true;
+            break;
+        }
+        if (bits & kBitDisconnected) {
+            disconnected = true;
+            break;
+        }
+        if (bits & kBitCancel) {
+            cancelled = true;
+            break;
+        }
+    }
+    if (cancelled || !alive()) {
+        // 页面已卸载：不再写 SsidManager / 弹窗，连接结果丢弃。
+        FinishConnectTask(ctx);
+        return;
+    }
 
-    if (bits & kBitConnected) {
+    if (connected) {
+        if (!alive()) {
+            FinishConnectTask(ctx);
+            return;
+        }
         // 拿到 IP，记一笔到 SsidManager（SaveToNvs 内已经持久化，重启后生效）。
         // 旧记录必须清掉：否则重启后自动连接会一直优先重试旧 SSID，
         // 新网络虽然保存成功却永远连不上。
-        auto& ssid_mgr = SsidManager::GetInstance();
-        ssid_mgr.Clear();
-        ssid_mgr.AddSsid(ctx->ssid, ctx->password);
+        {
+            std::lock_guard<std::mutex> ssid_lock(s_ssid_mutex);
+            auto& ssid_mgr = SsidManager::GetInstance();
+            ssid_mgr.Clear();
+            ssid_mgr.AddSsid(ctx->ssid, ctx->password);
+        }
         snprintf(buf, sizeof(buf), I18n::T("连接 %s 成功"), ctx->ssid.c_str());
         post_status(buf, kColorSuccess);
         refresh_saved_list();
         // 网络页使用独立 STA 栈，应用侧 WifiStation 仍处于停止状态。
         // 保存 SSID 后必须重启，让 WifiStation 用新配置重新初始化并接管网络。
         post_open_success_and_reboot(ctx->ssid);
-    } else if (bits & kBitDisconnected) {
+    } else if (disconnected) {
         const uint8_t reason = s_last_disconnect_reason;
         const char* mapped = disconnect_reason_text(reason);
         std::string detail;
@@ -764,13 +1086,11 @@ void connect_task(void* arg) {
         post_show_failure(I18n::T("连接超时"), I18n::T("未能在 15 秒内完成连接，请检查网络后重试"));
     }
 
-    s_connect_in_progress = false;
-    delete ctx;
-    vTaskDelete(nullptr);
+    FinishConnectTask(ctx);
 }
 
 void schedule_connect(const std::string& ssid, const std::string& password) {
-    if (s_connect_in_progress) {
+    if (s_connect_in_progress.load(std::memory_order_acquire)) {
         post_status(I18n::T("已有正在进行的连接任务"), kColorScanning);
         return;
     }
@@ -782,13 +1102,13 @@ void schedule_connect(const std::string& ssid, const std::string& password) {
         post_status(I18n::T("密码超长"), kColorError);
         return;
     }
-    auto* ctx = new ConnectCtx{ssid, password};
-    s_connect_in_progress = true;
+    auto* ctx = new ConnectCtx{ssid, password, CurrentSession()};
+    s_connect_in_progress.store(true, std::memory_order_release);
     // 立刻弹出转圈遮罩，覆盖密码键盘，让用户得到「我点了连接」的视觉反馈。
     open_connecting_popup(ssid);
     if (xTaskCreate(connect_task, "wifi_connect", 4096, ctx, 5, nullptr) != pdPASS) {
         delete ctx;
-        s_connect_in_progress = false;
+        s_connect_in_progress.store(false, std::memory_order_release);
         post_status(I18n::T("无法启动连接任务"), kColorError);
         close_status_popup();
     }
@@ -815,6 +1135,10 @@ void on_nearby_item_delete(lv_event_t* e) {
 
 void rebuild_nearby_list_now() {
     if (s_ui.nearby_list == nullptr) return;
+    // 在锁内取快照，后续建控件不持锁：扫描任务可以继续更新结果，不会和
+    // LVGL 线程同时 clear/push_back（旧实现会导致 vector 内存破坏）。
+    bool scan_in_progress = false;
+    std::vector<ApItem> results = SnapshotScanResults(&scan_in_progress);
     // 不能用 lv_obj_clean()：会把 nearby_spinner 这个浮层子物件也一起删掉。
     // 改成倒序遍历，只删非 spinner 的旧 item / 提示文本。
     for (int32_t i = static_cast<int32_t>(
@@ -826,10 +1150,10 @@ void rebuild_nearby_list_now() {
         }
     }
 
-    if (s_scan_results.empty()) {
+    if (results.empty()) {
         // 扫描中（spinner 在转）就别再叠一句「未发现网络…」了，那句话只在
         // 真正扫完发现空结果 / 还没开过扫描的时候才有意义。
-        if (s_scan_in_progress) {
+        if (scan_in_progress) {
             return;
         }
         lv_obj_t* hint = lv_label_create(s_ui.nearby_list);
@@ -841,7 +1165,7 @@ void rebuild_nearby_list_now() {
         return;
     }
 
-    for (auto& ap : s_scan_results) {
+    for (auto& ap : results) {
         lv_obj_t* item = lv_button_create(s_ui.nearby_list);
         lv_obj_set_width(item, LV_PCT(100));
         lv_obj_set_height(item, 60);
@@ -887,17 +1211,71 @@ struct SavedActionCtx {
     int index;
 };
 
+// 后台写 NVS 完成后回 UI 的完成消息：带上发起时的 session，旧页面结果不落到新页面。
+struct AsyncSavedDone {
+    uint32_t session = 0;
+    bool clear_all = false;
+    bool set_default = false;
+};
+
+void async_saved_action_done(void* data) {
+    auto* done = static_cast<AsyncSavedDone*>(data);
+    if (done == nullptr) return;
+    if (IsSessionCurrent(done->session)) {
+        if (done->set_default) {
+            post_status(I18n::T("已设置为默认网络"), kColorSuccess);
+        } else {
+            post_status(done->clear_all ? "所有网络已被清除" : "已删除该网络",
+                        kColorSuccess);
+        }
+        refresh_saved_list();
+    }
+    delete done;
+}
+
+struct SetDefaultSavedArg {
+    int index = 0;
+    uint32_t session = 0;
+};
+
+// 「设为默认」同样会写 NVS（SsidManager::SetDefaultSsid），必须放后台任务：
+// 在 LVGL 任务里同步写 flash 会卡死/蓝屏（与删除 WiFi 同坑）。
+void set_default_saved_task(void* param) {
+    auto* arg = static_cast<SetDefaultSavedArg*>(param);
+    const int index = arg->index;
+    const uint32_t session = arg->session;
+    delete arg;
+    ESP_LOGI(TAG, "[default] task begin idx=%d", index);
+    {
+        std::lock_guard<std::mutex> ssid_lock(s_ssid_mutex);
+        SsidManager::GetInstance().SetDefaultSsid(index);
+    }
+    ESP_LOGI(TAG, "[default] task done idx=%d", index);
+    auto* done = new AsyncSavedDone{};
+    done->session = session;
+    done->set_default = true;
+    if (lv_async_call(async_saved_action_done, done) != LV_RESULT_OK) {
+        delete done;
+    }
+    vTaskDelete(nullptr);
+}
+
 void on_saved_set_default(lv_event_t* e) {
     auto* ctx = static_cast<SavedActionCtx*>(lv_event_get_user_data(e));
     if (ctx == nullptr) return;
-    SsidManager::GetInstance().SetDefaultSsid(ctx->index);
-    post_status(I18n::T("已设置为默认网络"), kColorSuccess);
-    refresh_saved_list();
+    auto* arg = new SetDefaultSavedArg{ctx->index, CurrentSession()};
+    if (xTaskCreate(set_default_saved_task, "wifi_default", 4096, arg, 4,
+                    nullptr) != pdPASS) {
+        delete arg;
+        ESP_LOGE(TAG, "[default] create task failed");
+        post_status(I18n::T("设置默认网络失败"), kColorError);
+    }
 }
 
 struct RemoveSavedArg {
     int index;
     bool clear_all;
+    uint32_t session;
 };
 
 // 删除/清空已保存 WiFi 必须在独立任务里做：SsidManager 内部会
@@ -906,41 +1284,49 @@ struct RemoveSavedArg {
 void remove_saved_task(void* param) {
     auto* arg = static_cast<RemoveSavedArg*>(param);
     ESP_LOGI(TAG, "[del] task begin idx=%d clear=%d", arg->index, arg->clear_all ? 1 : 0);
-    if (arg->clear_all) {
-        SsidManager::GetInstance().Clear();
-    } else {
-        SsidManager::GetInstance().RemoveSsid(arg->index);
+    bool list_empty = false;
+    {
+        std::lock_guard<std::mutex> ssid_lock(s_ssid_mutex);
+        if (arg->clear_all) {
+            SsidManager::GetInstance().Clear();
+        } else {
+            SsidManager::GetInstance().RemoveSsid(arg->index);
+        }
+        list_empty = SsidManager::GetInstance().GetSsidList().empty();
     }
     // 已保存列表空了就主动断开并清空站点配置：否则 WifiStation 会拿旧密码反复重连，
     // 既让设置页连不上也容易在切换过程中出问题。
-    if (SsidManager::GetInstance().GetSsidList().empty()) {
-        esp_wifi_disconnect();
-        wifi_config_t wc = {};
-        esp_wifi_get_config(WIFI_IF_STA, &wc);
-        wc.sta.ssid[0] = '\\0';
-        wc.sta.password[0] = '\\0';
-        wc.sta.bssid_set = false;
-        wc.sta.channel = 0;
-        esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (list_empty) {
+        // 与卸载 worker 的 teardown 串行，避免在 WiFi 栈正在 deinit 时操作它。
+        std::lock_guard<std::mutex> wifi_lock(s_wifi_mutex);
+        if (s_wifi_initialized.load(std::memory_order_acquire)) {
+            esp_wifi_disconnect();
+            wifi_config_t wc = {};
+            esp_wifi_get_config(WIFI_IF_STA, &wc);
+            wc.sta.ssid[0] = '\0';
+            wc.sta.password[0] = '\0';
+            wc.sta.bssid_set = false;
+            wc.sta.channel = 0;
+            esp_wifi_set_config(WIFI_IF_STA, &wc);
+        }
     }
     ESP_LOGI(TAG, "[del] task done");
     const bool clear_all = arg->clear_all;
+    const uint32_t session = arg->session;
     delete arg;
-    lv_async_call(
-        [](void* p2) {
-            if (!s_screen_active) return;
-            const bool clear = (p2 != nullptr);
-            post_status(clear ? "所有网络已被清除" : "已删除该网络", kColorSuccess);
-            refresh_saved_list();
-        },
-        clear_all ? reinterpret_cast<void*>(1) : nullptr);
+    auto* done = new AsyncSavedDone{};
+    done->session = session;
+    done->clear_all = clear_all;
+    if (lv_async_call(async_saved_action_done, done) != LV_RESULT_OK) {
+        delete done;
+    }
     vTaskDelete(nullptr);
 }
 
 void on_saved_remove(lv_event_t* e) {
     auto* ctx = static_cast<SavedActionCtx*>(lv_event_get_user_data(e));
     if (ctx == nullptr) return;
-    auto* arg = new RemoveSavedArg{ctx->index, false};
+    auto* arg = new RemoveSavedArg{ctx->index, false, CurrentSession()};
     if (xTaskCreate(remove_saved_task, "wifi_del", 4096, arg, 4, nullptr) != pdPASS) {
         delete arg;
         ESP_LOGE(TAG, "[del] create task failed");
@@ -952,7 +1338,7 @@ void on_saved_btn_delete(lv_event_t* e) {
 }
 
 void on_clear_all_saved(lv_event_t* /*e*/) {
-    auto* arg = new RemoveSavedArg{0, true};
+    auto* arg = new RemoveSavedArg{0, true, CurrentSession()};
     if (xTaskCreate(remove_saved_task, "wifi_del", 4096, arg, 4, nullptr) != pdPASS) {
         delete arg;
         ESP_LOGE(TAG, "[del] create task failed (clear)");
@@ -963,8 +1349,11 @@ void rebuild_saved_list_now() {
     if (s_ui.saved_list == nullptr) return;
     lv_obj_clean(s_ui.saved_list);
 
-    auto& mgr = SsidManager::GetInstance();
-    const auto& list = mgr.GetSsidList();
+    std::vector<SsidItem> list;
+    {
+        std::lock_guard<std::mutex> ssid_lock(s_ssid_mutex);
+        list = SsidManager::GetInstance().GetSsidList();
+    }
 
     if (list.empty()) {
         lv_obj_t* hint = lv_label_create(s_ui.saved_list);
@@ -1475,7 +1864,15 @@ void on_swipe_back() {
 void on_back_clicked(lv_event_t* /*e*/) { on_swipe_back(); }
 
 void on_screen_unloaded(lv_event_t* /*e*/) {
-    s_screen_active = false;
+    // 先推进 session 并唤醒后台任务：旧扫描 / 连接任务看到 session 失效后
+    // 自行退出，结果不会再写进下一张网络页。
+    s_page_session.fetch_add(1, std::memory_order_acq_rel);
+    s_screen_active.store(false, std::memory_order_release);
+    s_connect_in_progress.store(false, std::memory_order_release);
+    ClearScanResults();
+    if (s_evt_group != nullptr) {
+        xEventGroupSetBits(s_evt_group, kBitCancel);
+    }
     s_ui.screen        = nullptr;
     s_ui.status_label  = nullptr;
     s_ui.back_btn      = nullptr;
@@ -1519,7 +1916,6 @@ void on_screen_unloaded(lv_event_t* /*e*/) {
     s_restart_remaining = 0;
     s_restart_headline.clear();
     s_pending_ssid.clear();
-    s_scan_results.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1734,25 +2130,62 @@ int parse_sim_slot_from_ecsimcfg(const std::string& resp) {
     return -1;
 }
 
-// 把异步查到的槽位投递回 LVGL 线程：写 NVS 并刷新 UI 高亮 / "当前" 文字。
+// 把异步查到的槽位投递回 LVGL 线程：比对 / 刷新 UI；NVS 写放到后台任务。
 struct SimSlotQueryMsg {
     int slot;  // 0 / 1，-1 表示查询失败（不写 NVS，只刷新一下显示）
+    uint32_t session = 0;
 };
+
+struct SimSlotQueryArg {
+    uint32_t session = 0;
+};
+
+struct SimSlotPersistArg {
+    int slot = 0;
+    uint32_t session = 0;
+};
+
+void async_sim_slot_queried(void* user_data);
+
+// SaveSimSlot 内部会写 Settings（NVS），不能在 LVGL 线程同步做。
+// 写完后回 UI 线程再刷新高亮，避免刚触发就被读回旧值。
+void sim_slot_persist_task(void* param) {
+    auto* arg = static_cast<SimSlotPersistArg*>(param);
+    const int slot = arg->slot;
+    const uint32_t session = arg->session;
+    delete arg;
+    SaveSimSlot(slot);
+    ESP_LOGI(TAG, "sim_slot synced from modem: %d", slot);
+    auto* done = new SimSlotQueryMsg{slot, session};
+    if (lv_async_call(async_sim_slot_queried, done) != LV_RESULT_OK) {
+        delete done;
+    }
+    vTaskDelete(nullptr);
+}
 
 void async_sim_slot_queried(void* user_data) {
     auto* msg = static_cast<SimSlotQueryMsg*>(user_data);
-    if (screen_alive() && msg->slot >= 0) {
+    if (IsSessionCurrent(msg->session) && msg->slot >= 0) {
         if (GetSavedSimSlot() != msg->slot) {
-            SaveSimSlot(msg->slot);
-            ESP_LOGI(TAG, "sim_slot synced from modem: %d", msg->slot);
+            auto* arg = new SimSlotPersistArg{msg->slot, msg->session};
+            if (xTaskCreate(sim_slot_persist_task, "sim_save", 4096, arg, 4,
+                            nullptr) != pdPASS) {
+                delete arg;
+                ESP_LOGE(TAG, "xTaskCreate(sim_save) failed");
+                refresh_sim_slot_ui();
+            }
+        } else {
+            refresh_sim_slot_ui();
         }
-        refresh_sim_slot_ui();
     }
     delete msg;
 }
 
-void sim_slot_query_task(void* /*arg*/) {
-    auto* msg = new SimSlotQueryMsg{-1};
+void sim_slot_query_task(void* arg) {
+    auto* query_arg = static_cast<SimSlotQueryArg*>(arg);
+    const uint32_t session = query_arg != nullptr ? query_arg->session : 0;
+    delete query_arg;
+    auto* msg = new SimSlotQueryMsg{-1, session};
     Nt26Board* nt26 = GetNt26Board();
     if (nt26 != nullptr) {
         std::string resp;
@@ -1780,8 +2213,10 @@ void schedule_sim_slot_query() {
     if (GetNt26Board() == nullptr) {
         return;
     }
-    if (xTaskCreate(sim_slot_query_task, "sim_query", 4096, nullptr, 5,
+    auto* arg = new SimSlotQueryArg{CurrentSession()};
+    if (xTaskCreate(sim_slot_query_task, "sim_query", 4096, arg, 5,
                     nullptr) != pdPASS) {
+        delete arg;
         ESP_LOGE(TAG, "xTaskCreate(sim_query) failed");
     }
 }
@@ -2401,10 +2836,11 @@ void build_tabview(lv_obj_t* parent) {
 // 公共接口
 // ===========================================================================
 lv_obj_t* NetworkScreen::Create() {
-    s_screen_active = true;
-    s_scan_in_progress = false;
-    s_connect_in_progress = false;
-    s_scan_results.clear();
+    // 新页面实例：推进 session，清掉上一实例遗留的扫描 / 连接状态。
+    s_page_session.fetch_add(1, std::memory_order_acq_rel);
+    s_screen_active.store(true, std::memory_order_release);
+    s_connect_in_progress.store(false, std::memory_order_release);
+    ClearScanResults();
 
     lv_obj_t* scr = lv_obj_create(nullptr);
     s_ui.screen = scr;
@@ -2452,9 +2888,17 @@ void NetworkScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         }
     } else {
         ESP_LOGI(TAG, "unload: network_screen");
-        s_screen_active = false;
-        // 释放我们的 wifi 资源并恢复 WifiStation 接管。函数内部以
-        // s_wifi_initialized 短路；4G 模式下未初始化时是 no-op。
-        wifi_teardown_for_screen();
+        s_page_session.fetch_add(1, std::memory_order_acq_rel);
+        s_screen_active.store(false, std::memory_order_release);
+        s_connect_in_progress.store(false, std::memory_order_release);
+        ClearScanResults();
+        // 唤醒仍在等扫描 / 连接结果的后台任务，让它们尽快退出。
+        if (s_evt_group != nullptr) {
+            xEventGroupSetBits(s_evt_group, kBitCancel);
+        }
+        // 释放我们的 wifi 资源并恢复 WifiStation 接管。放到后台 worker 做，
+        // 避免 esp_wifi_stop/deinit + WifiStation::Start 阻塞 LVGL 线程；
+        // 4G 模式下未初始化时是 no-op。
+        schedule_wifi_teardown();
     }
 }

@@ -321,24 +321,100 @@ target_link_libraries(${COMPONENT_LIB} PRIVATE idf::esp_driver_tsens)
 # 配置阶段取值的旧做法会让增量编译一直带着旧提交号；而为了刷新它每轮 reconfigure
 # 又会导致大面积重编（编译从 1 分钟涨到 5~11 分钟）。
 set(APP_GIT_INFO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/app_git_info.h")
-# 只在 git 引用变化时才重跑生成脚本，没有提交变化时构建是真正的空转。
-set(APP_GIT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/HEAD")
-foreach(ref refs/heads/main refs/heads/master)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/${ref}")
-        list(APPEND APP_GIT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../.git/${ref}")
-    endif()
-endforeach()
+get_filename_component(APP_GIT_REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
-add_custom_command(
-    OUTPUT ${APP_GIT_INFO_HEADER}
-    COMMAND ${CMAKE_COMMAND}
-            -DREPO_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
-            -DOUT_FILE=${APP_GIT_INFO_HEADER}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/git_info.cmake
-    DEPENDS ${APP_GIT_DEPENDS}
-    COMMENT "Stamping git commit into firmware"
-    VERBATIM)
-add_custom_target(app_git_info DEPENDS ${APP_GIT_INFO_HEADER})
+# git worktree 里 <repo>/.git 是文件（gitdir: ...），不能直接当依赖路径。
+# 配置阶段用 `git rev-parse --git-path HEAD` 解析真实 HEAD 路径（相对仓库根或绝对），
+# 并依赖当前分支 ref / main / master / packed-refs，保留“只有提交变化才重生成”。
+set(APP_GIT_DEPENDS "")
+set(APP_GIT_HEAD_PATH "")
+
+execute_process(
+    COMMAND git rev-parse --git-path HEAD
+    WORKING_DIRECTORY "${APP_GIT_REPO_DIR}"
+    OUTPUT_VARIABLE APP_GIT_HEAD_PATH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE APP_GIT_HEAD_RC
+    ERROR_QUIET)
+if(NOT "${APP_GIT_HEAD_RC}" STREQUAL "0")
+    set(APP_GIT_HEAD_PATH "")
+endif()
+if(APP_GIT_HEAD_PATH)
+    if(NOT IS_ABSOLUTE "${APP_GIT_HEAD_PATH}")
+        set(APP_GIT_HEAD_PATH "${APP_GIT_REPO_DIR}/${APP_GIT_HEAD_PATH}")
+    endif()
+    file(TO_CMAKE_PATH "${APP_GIT_HEAD_PATH}" APP_GIT_HEAD_PATH)
+    if(EXISTS "${APP_GIT_HEAD_PATH}")
+        list(APPEND APP_GIT_DEPENDS "${APP_GIT_HEAD_PATH}")
+    else()
+        set(APP_GIT_HEAD_PATH "")
+    endif()
+endif()
+
+if(APP_GIT_HEAD_PATH)
+    # HEAD 通常是指向 refs/heads/<branch> 的符号引用：提交时变的是分支 ref 文件，
+    # 不是 HEAD 文件本身，所以要把当前分支 ref 也加入依赖。
+    execute_process(
+        COMMAND git symbolic-ref -q HEAD
+        WORKING_DIRECTORY "${APP_GIT_REPO_DIR}"
+        OUTPUT_VARIABLE APP_GIT_SYMREF
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE APP_GIT_SYMREF_RC
+        ERROR_QUIET)
+    set(APP_GIT_REF_NAMES "")
+    if("${APP_GIT_SYMREF_RC}" STREQUAL "0" AND APP_GIT_SYMREF)
+        list(APPEND APP_GIT_REF_NAMES "${APP_GIT_SYMREF}")
+    endif()
+    list(APPEND APP_GIT_REF_NAMES "refs/heads/main" "refs/heads/master" "packed-refs")
+    list(REMOVE_DUPLICATES APP_GIT_REF_NAMES)
+    foreach(APP_GIT_REF_NAME IN LISTS APP_GIT_REF_NAMES)
+        execute_process(
+            COMMAND git rev-parse --git-path "${APP_GIT_REF_NAME}"
+            WORKING_DIRECTORY "${APP_GIT_REPO_DIR}"
+            OUTPUT_VARIABLE APP_GIT_REF_PATH
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE APP_GIT_REF_RC
+            ERROR_QUIET)
+        if("${APP_GIT_REF_RC}" STREQUAL "0" AND APP_GIT_REF_PATH)
+            if(NOT IS_ABSOLUTE "${APP_GIT_REF_PATH}")
+                set(APP_GIT_REF_PATH "${APP_GIT_REPO_DIR}/${APP_GIT_REF_PATH}")
+            endif()
+            file(TO_CMAKE_PATH "${APP_GIT_REF_PATH}" APP_GIT_REF_PATH)
+            if(EXISTS "${APP_GIT_REF_PATH}")
+                list(APPEND APP_GIT_DEPENDS "${APP_GIT_REF_PATH}")
+            endif()
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES APP_GIT_DEPENDS)
+    list(APPEND APP_GIT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/git_info.cmake")
+endif()
+
+if(APP_GIT_DEPENDS)
+    message(STATUS "Firmware provenance: incremental deps = ${APP_GIT_DEPENDS}")
+    add_custom_command(
+        OUTPUT ${APP_GIT_INFO_HEADER}
+        COMMAND ${CMAKE_COMMAND}
+                -DREPO_DIR=${APP_GIT_REPO_DIR}
+                -DOUT_FILE=${APP_GIT_INFO_HEADER}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/git_info.cmake
+        DEPENDS ${APP_GIT_DEPENDS}
+        COMMENT "Stamping git commit into firmware"
+        VERBATIM)
+    add_custom_target(app_git_info DEPENDS ${APP_GIT_INFO_HEADER})
+else()
+    # 降级：配置阶段拿不到 HEAD 真实路径时，不再依赖一个可能不存在的文件，
+    # 改为每次构建都跑生成脚本（ALL + BYPRODUCTS）。git_info.cmake 只在内容变化时
+    # 改写头文件，因此 main.cc 仍然只在提交真正变化时才重编。
+    message(WARNING "Firmware provenance: cannot resolve git HEAD path; falling back to always-run generation (rewrites header only when commit changes)")
+    add_custom_target(app_git_info ALL
+        COMMAND ${CMAKE_COMMAND}
+                -DREPO_DIR=${APP_GIT_REPO_DIR}
+                -DOUT_FILE=${APP_GIT_INFO_HEADER}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/git_info.cmake
+        BYPRODUCTS ${APP_GIT_INFO_HEADER}
+        COMMENT "Stamping git commit into firmware (always-run fallback)"
+        VERBATIM)
+endif()
 add_dependencies(${COMPONENT_LIB} app_git_info)
 target_include_directories(${COMPONENT_LIB} PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated")

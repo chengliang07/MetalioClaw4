@@ -8,6 +8,7 @@
 #include <ctime>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -233,20 +234,41 @@ bool s_cache_valid = false;
 std::time_t s_tasks_cache_at = 0;
 
 constexpr const char* kTasksCachePath = "/sdcard/system/english_tasks.txt";
+std::mutex s_tasks_cache_mutex;
 
-void SaveTasksCache() {
+BaseType_t CreateWorkerTask(TaskFunction_t function, const char* name,
+                            uint32_t stack_depth, void* arg);
+void FinishWorkerTask();
+
+struct TasksCacheWriteArg {
+    EnglishTaskList tasks;
+    std::time_t timestamp = 0;
+};
+
+// SD 卡写放到后台任务：LVGL 线程里同步 fopen/fprintf/fclose 会吃掉帧。
+void SaveTasksCacheWorker(void* arg) {
+    std::unique_ptr<TasksCacheWriteArg> job(
+        static_cast<TasksCacheWriteArg*>(arg));
+    std::lock_guard<std::mutex> lock(s_tasks_cache_mutex);
     FILE* file = std::fopen(kTasksCachePath, "w");
-    if (file == nullptr) {
-        return;
+    if (file != nullptr) {
+        std::fprintf(file, "#%d\n", static_cast<int>(job->timestamp));
+        for (const auto& task : job->tasks) {
+            std::fprintf(file, "%s|%s|%s|%d|%d\n", task.id.c_str(),
+                         task.task_date.c_str(), task.status.c_str(),
+                         task.phrase_count, task.can_review ? 1 : 0);
+        }
+        std::fclose(file);
     }
-    s_tasks_cache_at = std::time(nullptr);
-    std::fprintf(file, "#%d\n", static_cast<int>(s_tasks_cache_at));
-    for (const auto& task : s_tasks) {
-        std::fprintf(file, "%s|%s|%s|%d|%d\n", task.id.c_str(),
-                     task.task_date.c_str(), task.status.c_str(),
-                     task.phrase_count, task.can_review ? 1 : 0);
+    FinishWorkerTask();
+}
+
+void SaveTasksCacheAsync(const EnglishTaskList& tasks, std::time_t timestamp) {
+    auto* job = new TasksCacheWriteArg{tasks, timestamp};
+    if (CreateWorkerTask(SaveTasksCacheWorker, "english_cache", 8192, job) !=
+        pdPASS) {
+        delete job;
     }
-    std::fclose(file);
 }
 
 // 列表写入 SD 后，冷启动首次进入也能先显示上次的任务。
@@ -522,11 +544,17 @@ void StartAutoPronounce();
 
 void AdvanceAfterChoiceFeedback() {
     CancelChoiceFeedback();
-    SetStatus(I18n::T("结果已保存"));
+    // 防御：用户可能在反馈定时器到期前返回列表 / 退出复习，或索引已失效。
+    if (!s_in_review || s_review.entries.empty() ||
+        s_current_index >= s_review.entries.size()) {
+        s_choice_locked = false;
+        return;
+    }
     if (s_current_index + 1 >= s_review.entries.size()) {
         BuildComplete();
         return;
     }
+    SetStatus(I18n::T("结果已保存"));
     s_current_index++;
     s_stage = 0;
     BuildReview();
@@ -875,7 +903,8 @@ void PostRequestResult(RequestResult* result) {
                         s_tasks = std::move(resolved->tasks);
                         s_cached_tasks = s_tasks;
                         s_cache_valid = true;
-                        SaveTasksCache();
+                        s_tasks_cache_at = std::time(nullptr);
+                        SaveTasksCacheAsync(s_tasks, s_tasks_cache_at);
                         BuildTaskList();
                         SetStatus(s_tasks.empty()
                                       ? I18n::T("还未收到任务")
@@ -1354,10 +1383,16 @@ void OnChoiceClicked(lv_event_t* event) {
             AdvanceAfterChoiceFeedback();
         },
         kChoiceFeedbackMs, nullptr);
-    lv_timer_set_repeat_count(s_choice_feedback_timer, 1);
+    if (s_choice_feedback_timer == nullptr) {
+        // 定时器创建失败也要推进，不能让锁把这一题卡死。
+        AdvanceAfterChoiceFeedback();
+    } else {
+        lv_timer_set_repeat_count(s_choice_feedback_timer, 1);
+    }
 }
 
 void OnBackToListClicked(lv_event_t* /*event*/) {
+    CancelChoiceFeedback();
     s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
     s_pronounce_url.clear();
     PodcastPlayer::SetEventCallback(nullptr, nullptr);
@@ -1372,12 +1407,32 @@ void OnBackToListClicked(lv_event_t* /*event*/) {
                               : I18n::T("选择任务开始复习"));
 }
 
+// 翻卡模式的「已经掌握 / 还需努力」：提交后必须推进到下一题。
+// 与选择题共用 s_choice_locked 防连点 + 650ms 反馈定时器，到期统一走
+// AdvanceAfterChoiceFeedback()；期间返回列表 / 退出会取消定时器。
+void OnFlipChoiceClicked(const char* result) {
+    if (!s_in_review || s_choice_locked ||
+        s_current_index >= s_review.entries.size()) {
+        return;
+    }
+    s_choice_locked = true;
+    StartSubmitWorker(result);
+    s_choice_feedback_timer = lv_timer_create(
+        [](lv_timer_t* timer) {
+            s_choice_feedback_timer = nullptr;
+            lv_timer_delete(timer);
+            AdvanceAfterChoiceFeedback();
+        },
+        kChoiceFeedbackMs, nullptr);
+    lv_timer_set_repeat_count(s_choice_feedback_timer, 1);
+}
+
 void OnRememberedClicked(lv_event_t* /*event*/) {
-    StartSubmitWorker("remembered");
+    OnFlipChoiceClicked("remembered");
 }
 
 void OnForgottenClicked(lv_event_t* /*event*/) {
-    StartSubmitWorker("forgotten");
+    OnFlipChoiceClicked("forgotten");
 }
 
 void ReturnHome() {
@@ -1412,6 +1467,8 @@ void ReturnHome() {
 
 // 复习中先回任务列表，列表页再点才离开英语页。
 void HandleBack() {
+    // 反馈定时器到期前就返回：取消定时器，避免它在新列表页上推进/重建内容。
+    CancelChoiceFeedback();
     if (s_in_review) {
         SaveReviewProgress();
         s_review = EnglishReview{};
@@ -1455,6 +1512,7 @@ void OnScreenUnloaded(lv_event_t* event) {
     s_current_index = 0;
     s_stage = 0;
     s_in_review = false;
+    s_choice_locked = false;
     s_ui = EnglishUi{};
 }
 
@@ -1507,6 +1565,7 @@ lv_obj_t* EnglishScreen::Create(lv_obj_t* return_screen) {
     s_current_index = 0;
     s_stage = 0;
     s_in_review = false;
+    s_choice_locked = false;
 
     BuildHeader(screen);
 
@@ -1573,6 +1632,7 @@ void EnglishScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         }
     } else {
         ESP_LOGI(TAG, "unload: english_screen");
+        CancelChoiceFeedback();
         CancelAutoPronounce();
         s_pronounce_generation.fetch_add(1, std::memory_order_acq_rel);
         s_pronounce_url.clear();

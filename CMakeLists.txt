@@ -4,7 +4,9 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.16)
 
-set(PROJECT_VER "2.0.141")
+# Firmware version. Override from CI/local with -DPROJECT_VER=x.y.z.
+# Keep the literal `set(PROJECT_VER "...")` line: scripts/release.py parses it.
+set(PROJECT_VER "2.0.141" CACHE STRING "Firmware version (override with -DPROJECT_VER=x.y.z)")
 
 # Add this line to disable the specific warning
 add_compile_options(-Wno-missing-field-initializers)
@@ -31,4 +33,3 @@ if(NOT CONFIG_USE_CUSTOM_WAKE_WORD AND EXISTS "${CMAKE_SOURCE_DIR}/wakeword/srmo
         message(WARNING "wakeword/srmodels.bin exists but srmodels_bin target not found; custom wakeword override skipped")
     endif()
 endif()
-

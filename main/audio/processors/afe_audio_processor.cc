@@ -11,7 +11,11 @@ AfeAudioProcessor::AfeAudioProcessor()
     event_group_ = xEventGroupCreate();
 }
 
-void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
+bool AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
+    if (codec == nullptr) {
+        ESP_LOGE(TAG, "Initialize failed: codec is null");
+        return false;
+    }
     codec_ = codec;
     frame_samples_ = frame_duration_ms * 16000 / 1000;
 
@@ -28,20 +32,24 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
         input_format.push_back('R');
     }
 
-    srmodel_list_t *models;
+    srmodel_list_t *models = nullptr;
     if (models_list == nullptr) {
         models = esp_srmodel_init("model");
     } else {
         models = models_list;
     }
 
-    char* ns_model_name = esp_srmodel_filter(models, ESP_NSNET_PREFIX, NULL);
-    char* vad_model_name = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
+    char* ns_model_name = models != nullptr ? esp_srmodel_filter(models, ESP_NSNET_PREFIX, NULL) : nullptr;
+    char* vad_model_name = models != nullptr ? esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL) : nullptr;
     
     // 低成本档：真机实测语音会话（唤醒词+AEC+NS+Opus+TLS）一次吃掉约 190KB
     // 内部 RAM，剩 36KB 时 MQTT 的 TLS 就写不出去了（表现为全模块"发送失败"）。
     // LOW_COST 版本用更少内部缓冲；如回声/唤醒灵敏度变差，改回 HIGH_PERF 即可。
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), NULL, AFE_TYPE_VC, AFE_MODE_LOW_COST);
+    if (afe_config == nullptr) {
+        ESP_LOGE(TAG, "Initialize failed: afe_config_init returned null");
+        return false;
+    }
     afe_config->aec_mode = AEC_MODE_SR_LOW_COST;
     // 打断开启时 AFE 与 TTS 同时运行。VAD 用最不敏感的档位，
     // 避免扬声器残留回声被当成用户说话而反复自打断。
@@ -68,23 +76,47 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
     afe_config->aec_init = true;
     afe_config->vad_init = true;
 
+    bool created = false;
     {
         std::lock_guard<std::mutex> lock(afe_mutex_);
         if (afe_data_ != nullptr) {
-            return;
+            // 已经初始化过（含上次 Deinitialize 超时、旧实例仍在的情况）：
+            // 撤销可能挂起的释放请求，复用现有实例；同时释放本次新建的 config。
+            release_requested_.store(false, std::memory_order_release);
+            afe_config_free(afe_config);
+            return true;
         }
         afe_iface_ = esp_afe_handle_from_config(afe_config);
-        afe_data_ = afe_iface_->create_from_config(afe_config);
+        if (afe_iface_ != nullptr) {
+            afe_data_ = afe_iface_->create_from_config(afe_config);
+        }
+        created = (afe_iface_ != nullptr && afe_data_ != nullptr);
+        if (!created) {
+            ESP_LOGE(TAG, "Initialize failed: AFE create_from_config failed");
+            afe_data_ = nullptr;
+            afe_iface_ = nullptr;
+        }
+        afe_config_free(afe_config);
+    }
+    if (!created) {
+        return false;
     }
 
     // 任务只建一次：释放 AFE 后任务停在 PROCESSOR_RUNNING 上，重建时复用。
     if (task_handle_ == nullptr) {
-        xTaskCreate([](void* arg) {
+        BaseType_t task_created = xTaskCreate([](void* arg) {
             auto this_ = (AfeAudioProcessor*)arg;
             this_->AudioProcessorTask();
             vTaskDelete(NULL);
         }, "audio_communication", 4096, this, 3, &task_handle_);
+        if (task_created != pdPASS) {
+            ESP_LOGE(TAG, "Initialize failed: cannot create audio processor task");
+            task_handle_ = nullptr;
+            DestroyAfe();
+            return false;
+        }
     }
+    return true;
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {
@@ -122,7 +154,7 @@ void AfeAudioProcessor::Deinitialize() {
 
 size_t AfeAudioProcessor::GetFeedSize() {
     std::lock_guard<std::mutex> lock(afe_mutex_);
-    if (afe_data_ == nullptr) {
+    if (afe_data_ == nullptr || afe_iface_ == nullptr) {
         return 0;
     }
     return afe_iface_->get_feed_chunksize(afe_data_);
@@ -130,7 +162,7 @@ size_t AfeAudioProcessor::GetFeedSize() {
 
 void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
     std::lock_guard<std::mutex> lock(afe_mutex_);
-    if (afe_data_ == nullptr) {
+    if (afe_data_ == nullptr || afe_iface_ == nullptr) {
         return;
     }
     // 回声诊断：累计输入麦克风与参考通道能量（1 秒打印一次）
@@ -152,8 +184,16 @@ void AfeAudioProcessor::Start() {
     is_speaking_ = false;
     speech_frames_ = 0;
     output_buffer_.clear();
-    std::lock_guard<std::mutex> lock(afe_mutex_);
-    if (afe_data_ != nullptr) {
+    {
+        std::lock_guard<std::mutex> lock(afe_mutex_);
+        if (afe_data_ == nullptr || afe_iface_ == nullptr) {
+            ESP_LOGW(TAG, "Start ignored: AFE not initialized");
+            return;
+        }
+        // 上一次 Deinitialize 若超时，销毁可能还没执行；这里撤销销毁请求并复用实例，
+        // 避免"新 Start"与"旧 Destroy"交错。若销毁已完成（afe_data_ 为空），
+        // 上面已提前返回，等下一次 Initialize 重建。
+        release_requested_.store(false, std::memory_order_release);
         afe_iface_->reset_buffer(afe_data_);
     }
     xEventGroupSetBits(event_group_, PROCESSOR_RUNNING);
@@ -216,6 +256,7 @@ void AfeAudioProcessor::AudioProcessorTask() {
             data = afe_data_;
         }
         if (iface == nullptr || data == nullptr) {
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
@@ -352,6 +393,7 @@ void AfeAudioProcessor::AudioProcessorTask() {
 }
 
 void AfeAudioProcessor::EnableDeviceAec(bool enable) {
+    std::lock_guard<std::mutex> lock(afe_mutex_);
     if (afe_iface_ == nullptr || afe_data_ == nullptr) {
         ESP_LOGE(TAG, "EnableDeviceAec: AFE not initialized");
         return;

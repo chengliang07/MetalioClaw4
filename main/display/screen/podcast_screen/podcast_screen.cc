@@ -10,6 +10,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -295,6 +296,9 @@ std::atomic<uint32_t> s_load_generation{0};
 std::atomic<bool> s_download_running{false};
 std::atomic<uint32_t> s_download_generation{0};
 std::atomic<bool> s_playback_active{false};
+// 串行化「ResolvePlayUrl 返回后的二次校验 + 启动播放」与「停止/切集/退出」：
+// 避免用户刚点停止，后台解析结果正好在这之后把旧节目又播起来。
+std::mutex s_play_start_mutex;
 bool s_playing = false;
 int s_progress_max = 1;
 bool s_paused = false;
@@ -771,15 +775,22 @@ void BeginPlayAt(size_t index) {
         lv_slider_set_value(s_ui.progress, 0, LV_ANIM_OFF);
     }
     UpdateTimeLabel(0, item.duration_seconds);
-    const uint32_t request_generation =
-        s_request_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const uint32_t session = CurrentSession();
-    // 别的节目在播就立刻停；只有“已预播未开始”的播放器要留给下面复用。
-    PodcastPlayer::StopUnlessPrepared();
-    s_playback_active.store(false, std::memory_order_release);
-    s_playing = false;
-    s_paused = false;
-    s_preparing_play.store(true, std::memory_order_release);
+    uint32_t request_generation = 0;
+    uint32_t session = 0;
+    {
+        // 与「解析返回后的二次校验 + 启动播放」互斥：保证切集/停止的 generation
+        // 递增和旧请求的启动不会交错，旧请求的解析结果不会在新请求之后起播。
+        std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+        request_generation =
+            s_request_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        session = CurrentSession();
+        // 别的节目在播就立刻停；只有“已预播未开始”的播放器要留给下面复用。
+        PodcastPlayer::StopUnlessPrepared();
+        s_playback_active.store(false, std::memory_order_release);
+        s_playing = false;
+        s_paused = false;
+        s_preparing_play.store(true, std::memory_order_release);
+    }
     UpdateControls(false, false);
     // 准备阶段也留一个可点的“停止”，免得用户等半天却没法取消。
     if (s_ui.stop_btn != nullptr) {
@@ -797,51 +808,83 @@ void BeginPlayAt(size_t index) {
             [](void* arg) {
                 auto* result = static_cast<ResolveResult*>(arg);
                 std::string error;
-                if (result->session != CurrentSession() ||
-                    result->request_generation !=
-                        s_request_generation.load(
-                            std::memory_order_relaxed)) {
+                const uint32_t session = result->session;
+                const uint32_t request_generation =
+                    result->request_generation;
+                auto is_current = [session, request_generation]() {
+                    return IsCurrentSession(session) &&
+                           request_generation ==
+                               s_request_generation.load(
+                                   std::memory_order_acquire);
+                };
+                if (!is_current()) {
                     result->error = "播放请求已取消";
                 } else {
                     const PodcastPlayInfo play =
                         PodcastClient::ResolvePlayUrl(result->podcast_id,
                                                      error);
-                    s_current_direct.store(
-                        play.ok && !PodcastClient::IsOwnHost(play.url),
-                        std::memory_order_relaxed);
                     ESP_LOGI(TAG, "[timing] screen resolve id=%s ok=%d dt=%dms",
                              result->podcast_id.c_str(), play.ok ? 1 : 0,
                              static_cast<int>((esp_timer_get_time() -
                                                result->click_us) /
-                                              1000));
-                    if (!play.ok) {
-                        result->error =
-                            play.error.empty() ? error : play.error;
-                    } else if (PodcastPlayer::PlayPrepared(
-                                   play.url, error, result->click_us)) {
-                        // 进入列表时已预播：这里几乎立即出声。
-                        ESP_LOGI(TAG, "[timing] screen prepared hit dt=%dms",
-                                 static_cast<int>((esp_timer_get_time() -
-                                                   result->click_us) /
-                                                  1000));
-                        result->duration_seconds = play.duration_seconds;
-                    } else {
-                        ESP_LOGW(TAG, "prepared miss, fallback to start");
-                        PodcastPlayer::Stop();
-                        if (!PodcastPlayer::Start(play.url, error,
-                                                  result->click_us)) {
-                            result->error = error;
+                                               1000));
+                    // 解析是网络操作（可能几秒），期间用户可能点停止 / 切集 / 退出：
+                    // 返回后必须在同一把锁内二次校验 session + request_generation，
+                    // 通过后才允许启动播放；取消站点持同一把锁递增 generation 并 Stop。
+                    bool cancelled = false;
+                    {
+                        std::lock_guard<std::mutex> start_lock(
+                            s_play_start_mutex);
+                        if (!is_current()) {
+                            cancelled = true;
                         } else {
-                            result->duration_seconds =
-                                play.duration_seconds;
+                            s_current_direct.store(
+                                play.ok && !PodcastClient::IsOwnHost(play.url),
+                                std::memory_order_relaxed);
+                            if (!play.ok) {
+                                result->error =
+                                    play.error.empty() ? error : play.error;
+                            } else if (PodcastPlayer::PlayPrepared(
+                                           play.url, error,
+                                           result->click_us)) {
+                                // 进入列表时已预播：这里几乎立即出声。
+                                ESP_LOGI(
+                                    TAG,
+                                    "[timing] screen prepared hit dt=%dms",
+                                    static_cast<int>(
+                                        (esp_timer_get_time() -
+                                         result->click_us) /
+                                        1000));
+                                result->duration_seconds =
+                                    play.duration_seconds;
+                            } else {
+                                ESP_LOGW(TAG,
+                                         "prepared miss, fallback to start");
+                                PodcastPlayer::Stop();
+                                if (!PodcastPlayer::Start(
+                                        play.url, error, result->click_us)) {
+                                    result->error = error;
+                                } else {
+                                    result->duration_seconds =
+                                        play.duration_seconds;
+                                }
+                            }
                         }
+                    }
+                    if (cancelled) {
+                        result->error = "播放请求已取消";
                     }
                 }
                 if (lv_async_call(
                     [](void* data) {
                         std::unique_ptr<ResolveResult> resolved(
                             static_cast<ResolveResult*>(data));
-                        if (!IsCurrentSession(resolved->session)) {
+                        // session 或 request_generation 任一变化都把这条旧结果丢掉：
+                        // 停止 / 切集 / 退出后不能再修改新状态。
+                        if (!IsCurrentSession(resolved->session) ||
+                            resolved->request_generation !=
+                                s_request_generation.load(
+                                    std::memory_order_acquire)) {
                             return;
                         }
                         if (!resolved->error.empty() &&
@@ -1484,12 +1527,17 @@ void OnPauseClicked(lv_event_t* /*event*/) {
 
 void OnStopClicked(lv_event_t* /*event*/) {
     CancelClickWatchdog();
-    s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_preparing_play.store(false, std::memory_order_release);
-    s_playback_active.store(false, std::memory_order_release);
-    PodcastPlayer::Stop();
-    s_playing = false;
-    s_paused = false;
+    {
+        // 持锁递增 generation 并 Stop：与后台解析返回后的二次校验/启动互斥，
+        // 防止「点了停止，旧解析结果随后又把节目播起来」。
+        std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_preparing_play.store(false, std::memory_order_release);
+        s_playback_active.store(false, std::memory_order_release);
+        PodcastPlayer::Stop();
+        s_playing = false;
+        s_paused = false;
+    }
     UpdateControls(false, false);
     SetStatusDirect(I18n::T("已停止"));
     RebuildList();
@@ -1497,15 +1545,19 @@ void OnStopClicked(lv_event_t* /*event*/) {
 
 void ReturnHome() {
     const int64_t started_us = esp_timer_get_time();
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_running.store(false, std::memory_order_release);
-    s_preparing_play.store(false, std::memory_order_release);
-    s_playback_active.store(false, std::memory_order_release);
-    s_screen_active.store(false, std::memory_order_release);
-    PodcastPlayer::Stop();
+    {
+        // session/generation 递增与 Stop 一起持锁，后台解析结果回来时必然失效。
+        std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+        s_session.fetch_add(1, std::memory_order_acq_rel);
+        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_running.store(false, std::memory_order_release);
+        s_preparing_play.store(false, std::memory_order_release);
+        s_playback_active.store(false, std::memory_order_release);
+        s_screen_active.store(false, std::memory_order_release);
+        PodcastPlayer::Stop();
+    }
     lv_obj_t* old_screen = lv_screen_active();
     lv_obj_t* target = s_return_screen;
     s_return_screen = nullptr;
@@ -1549,16 +1601,19 @@ void OnSwipeBack() {
 
 void OnRefreshClicked(lv_event_t* /*event*/) {
     CancelClickWatchdog();
-    s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_load_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_running.store(false, std::memory_order_release);
-    s_preparing_play.store(false, std::memory_order_release);
-    s_playback_active.store(false, std::memory_order_release);
-    s_playing = false;
-    s_paused = false;
-    PodcastPlayer::Stop();
+    {
+        std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_load_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_running.store(false, std::memory_order_release);
+        s_preparing_play.store(false, std::memory_order_release);
+        s_playback_active.store(false, std::memory_order_release);
+        s_playing = false;
+        s_paused = false;
+        PodcastPlayer::Stop();
+    }
     UpdateControls(false, false);
 
     // 不先清空列表：刷新失败时继续显示上一批节目，不再直接掉到“暂无节目”。
@@ -1573,17 +1628,20 @@ void OnScreenUnloaded(lv_event_t* event) {
         return;
     }
     s_bound_screen = nullptr;
-    s_screen_active.store(false, std::memory_order_release);
     CancelClickWatchdog();
-    s_session.fetch_add(1, std::memory_order_acq_rel);
-    s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_generation.fetch_add(1, std::memory_order_acq_rel);
-    s_download_running.store(false, std::memory_order_release);
-    s_preparing_play.store(false, std::memory_order_release);
-    s_playback_active.store(false, std::memory_order_release);
-    PodcastPlayer::SetEventCallback(nullptr, nullptr);
-    PodcastPlayer::Stop();
+    {
+        std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+        s_screen_active.store(false, std::memory_order_release);
+        s_session.fetch_add(1, std::memory_order_acq_rel);
+        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_generation.fetch_add(1, std::memory_order_acq_rel);
+        s_download_running.store(false, std::memory_order_release);
+        s_preparing_play.store(false, std::memory_order_release);
+        s_playback_active.store(false, std::memory_order_release);
+        PodcastPlayer::SetEventCallback(nullptr, nullptr);
+        PodcastPlayer::Stop();
+    }
     s_current_title.clear();
     s_playing = false;
     s_paused = false;
@@ -1795,14 +1853,18 @@ void PodcastScreen::LifecycleCallback(screen_lifecycle_event_t event) {
     } else {
         ESP_LOGI(TAG, "unload: podcast_screen");
         const int64_t started_us = esp_timer_get_time();
-        s_screen_active.store(false, std::memory_order_release);
-        s_session.fetch_add(1, std::memory_order_acq_rel);
-        s_request_generation.fetch_add(1, std::memory_order_acq_rel);
-        s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
-        s_download_generation.fetch_add(1, std::memory_order_acq_rel);
-        s_download_running.store(false, std::memory_order_release);
-        s_playback_active.store(false, std::memory_order_release);
-        PodcastPlayer::SetEventCallback(nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> start_lock(s_play_start_mutex);
+            s_screen_active.store(false, std::memory_order_release);
+            s_session.fetch_add(1, std::memory_order_acq_rel);
+            s_request_generation.fetch_add(1, std::memory_order_acq_rel);
+            s_prefetch_generation.fetch_add(1, std::memory_order_acq_rel);
+            s_download_generation.fetch_add(1, std::memory_order_acq_rel);
+            s_download_running.store(false, std::memory_order_release);
+            s_preparing_play.store(false, std::memory_order_release);
+            s_playback_active.store(false, std::memory_order_release);
+            PodcastPlayer::SetEventCallback(nullptr, nullptr);
+        }
         // 这里曾等 4 秒收尾，返回键直接卡住。播放器摘除是同步完成的，
         // 后台 stop 收尾由新一次点播的开始任务自己等；这里只给 200ms 让常见情况干净退出。
         PodcastPlayer::StopAndWait(200);

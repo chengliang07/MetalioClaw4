@@ -54,6 +54,21 @@ std::atomic<Application*> g_barge_in_app{nullptr};
 
 #define TAG "Application"
 
+namespace {
+// 固件回滚保护：只有网络、OTA 校验和协议真正可用后才把当前固件标记为有效。
+// MarkCurrentVersionValid() 内部只在 PENDING_VERIFY 时才真正落盘，可安全重复调用；
+// 因此"启动完成 / 首次连接成功 / 首次打开音频通道"谁先到谁生效，失败的点之后还能再补。
+void MarkFirmwareValid(const char* reason) {
+    static std::mutex mutex;
+    static std::atomic<bool> logged{false};
+    std::lock_guard<std::mutex> lock(mutex);
+    Ota ota;
+    ota.MarkCurrentVersionValid();
+    if (!logged.exchange(true, std::memory_order_acq_rel)) {
+        ESP_LOGI(TAG, "firmware version validity confirmed (%s)", reason);
+    }
+}
+}  // namespace
 
 static const char* const STATE_STRINGS[] = {
     "unknown",
@@ -72,6 +87,9 @@ static const char* const STATE_STRINGS[] = {
 
 Application::Application() {
     event_group_ = xEventGroupCreate();
+    // 本地打断事件需要从音频任务回投到主事件循环；从构造起就可用，
+    // 这样口语页在从未进入 Speaking 状态前也能收到唤醒词/AfeWakeWord 的打断。
+    g_barge_in_app.store(this, std::memory_order_release);
 
     // 回声保护(AEC)默认关；开机后由 ApplyInterruptPreferenceFromNvs() 按 NVS 恢复
     aec_mode_ = kAecOff;
@@ -204,8 +222,7 @@ void Application::CheckNewVersion(Ota& ota) {
             // If upgrade failed, continue to normal operation (don't break, just fall through)
         }
 
-        // No new version, mark the current version as valid
-        // ota.MarkCurrentVersionValid();
+        // No new version; 版本有效性确认延后到 MarkFirmwareValid()（首次协议连接/启动完成后）。
         if (!ota.HasActivationCode() && !ota.HasActivationChallenge()) {
             xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
             // Exit the loop if done checking new version
@@ -481,9 +498,6 @@ void Application::Start() {
     /* Setup the audio service */
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
-    // 开机就把唤醒词引擎准备好：模型约 2.9MB PSRAM + 内部 RAM，
-    // 放在开机阶段分配，避免播客等页面用完后内存碎片化导致初始化失败/界面卡死。
-    audio_service_.PrewarmWakeWordEngine();
     audio_service_.Start();
 
     AudioServiceCallbacks callbacks;
@@ -521,9 +535,9 @@ void Application::Start() {
     /* Start the clock timer to update the status bar */
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
-    //直接校验OTA
+    // 版本有效性确认（回滚保护）延后到网络/OTA 校验/协议真正可用之后，
+    // 见 MarkFirmwareValid() 在 Start() 末尾与首次连接成功处的调用。
     Ota ota;
-    ota.MarkCurrentVersionValid();
 
 // #if CONFIG_ESP_HOSTED_ENABLED
 //     /* Boot-time probe: C5 ESP-Hosted slave (WiFi coprocessor) present? */
@@ -574,6 +588,10 @@ void Application::Start() {
     //加载唤醒词模型
     GetAudioService().SetModelsList(esp_srmodel_init("model"));
     GetAudioService().EnableWakeWordDetection(false);
+    // 唤醒词引擎预热必须在 SetModelsList 之后：此前 wake_word_ 还是 nullptr，
+    // PrewarmWakeWordEngine() 直接 return，预热从未生效。模型约 2.9MB PSRAM +
+    // 内部 RAM，趁开机内存干净时提前分配，避免播客等页面用完后碎片化导致失败/卡死。
+    GetAudioService().PrewarmWakeWordEngine();
     // 模型就绪后再同步回声保护(AEC)偏好，避免处理器尚未初始化
     ApplyInterruptPreferenceFromNvs();
 
@@ -596,6 +614,8 @@ void Application::Start() {
 
     protocol_->OnConnected([this]() {
         DismissAlert();
+        // MQTT 等首次连上服务端即视为协议可用，补做版本有效性确认（回滚保护）。
+        MarkFirmwareValid("protocol connected");
     });
 
     protocol_->OnNetworkError([this](const std::string& message) {
@@ -636,6 +656,8 @@ void Application::Start() {
     });
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
         board.SetPowerSaveMode(false);
+        // 音频通道成功打开说明握手/协议链路健康；若 Start() 阶段协议未起来，这里兜底确认版本。
+        MarkFirmwareValid("audio channel opened");
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
                 protocol_->server_sample_rate(), codec->output_sample_rate());
@@ -654,8 +676,16 @@ void Application::Start() {
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
+        if (!cJSON_IsString(type)) {
+            ESP_LOGW(TAG, "Incoming JSON missing string type");
+            return;
+        }
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
+            if (!cJSON_IsString(state)) {
+                ESP_LOGW(TAG, "tts message missing string state");
+                return;
+            }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this, display]() {
                     if (esp_timer_get_time() < abort_suppress_until_us_.load() &&
@@ -831,6 +861,8 @@ void Application::Start() {
             Schedule([this]() {
                 if (device_state_ == kDeviceStateSpeaking) {
                     aborted_ = true;
+                    // 服务端主动中断：丢掉尚未播放完的 TTS 队列并进入聆听。
+                    audio_service_.ClearPlaybackQueue();
                     SetListeningMode(kListeningModeAutoStop);
                 }
             });
@@ -894,6 +926,8 @@ void Application::Start() {
 
     has_server_time_ = ota.HasServerTime();
     if (protocol_started) {
+        // 网络已就绪、OTA 校验通过且协议已启动：健康运行，取消回滚保护。
+        MarkFirmwareValid("startup healthy");
         std::string message = std::string(Lang::Strings::VERSION) + ota.GetCurrentVersion();
         display->ShowNotification(message.c_str());
         display->SetChatMessage("system", "");
@@ -953,7 +987,9 @@ void Application::MainEventLoop() {
                 aec_mode_ != kAecOff && kBargeInByVad) {
                 ESP_LOGI(TAG, "local VAD barge-in, abort speaking");
                 audio_service_.SetVoiceUploadMuted(false);
-                audio_service_.SetBargeInVad(false, nullptr, true);
+                // 只有经过 AEC 的唤醒词引擎（AfeWakeWord）的预录才是干净人声；
+                // CustomWakeWord 缓存的是原始 mic，含播放期 TTS 回声，直接补发会污染 ASR。
+                audio_service_.SetBargeInVad(false, nullptr, audio_service_.IsAfeWakeWord());
                 audio_service_.AbortPlaybackGeneration();
                 AbortSpeaking(kAbortReasonNone);
                 SetListeningMode(kListeningModeAutoStop);
@@ -1044,7 +1080,9 @@ void Application::OnWakeWordDetected() {
         if (aec_mode_ != kAecOff) {
             ESP_LOGI(TAG, "wake word during speaking, interrupt");
             audio_service_.SetVoiceUploadMuted(false);
-            audio_service_.SetBargeInVad(false, nullptr, true);
+            // 同上：CustomWakeWord 无 AEC，预录里是 TTS 回声 + 唤醒词本身，
+            // 补发会让服务端把回声转成用户语音；只对 AEC 唤醒词引擎补发预录。
+            audio_service_.SetBargeInVad(false, nullptr, audio_service_.IsAfeWakeWord());
             audio_service_.AbortPlaybackGeneration();
             AbortSpeaking(kAbortReasonNone);
             SetListeningMode(kListeningModeAutoStop);
@@ -1064,6 +1102,10 @@ void Application::AbortSpeaking(AbortReason reason) {
     // 很快就到达的新一轮回答也一起吞掉。
     abort_suppress_until_us_ = esp_timer_get_time() + 1200000;
     stale_starts_ignored_ = 0;
+    // 真正打断必须立刻停掉尚未播完的 TTS（清空解码/播放队列并重置解码器）。
+    // 正常播完的 tts stop 不走这里，所以不会截断尾音；打断路径（本地 VAD、
+    // 唤醒词、按键、切页等）统一在此清队列。
+    audio_service_.ClearPlaybackQueue();
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
@@ -1108,6 +1150,8 @@ void Application::SetDeviceState(DeviceState state) {
             display->SetEmotion("neutral");
             audio_service_.SetBargeInActive(false);
             audio_service_.SetBargeInVad(false, nullptr);
+            // 回到待机前丢弃上一轮的预录，避免下次唤醒/打断时夹带旧音频。
+            audio_service_.ClearBargeInPreroll();
             audio_service_.SetVoiceUploadMuted(false);
             audio_service_.SetSelfAecReference(false);
             audio_service_.EnableVoiceProcessing(false);
@@ -1142,12 +1186,18 @@ void Application::SetDeviceState(DeviceState state) {
             bool need_start_listening = (previous_state == kDeviceStateSpeaking);
             if (previous_state == kDeviceStateSpeaking ||
                 !audio_service_.IsAudioProcessorRunning()) {
-                // 打断后必须清空未播放完的 TTS 并重置 AFE：
-                // 否则设备会继续放自己的尾音，服务端只能听到回声，识别不到用户。
                 need_start_listening = true;
-                audio_service_.EnableVoiceProcessing(true);
+                // 正常 TTS 播完（服务端下发 tts stop）从 Speaking 转入 Listening 时，
+                // 播放队列里还排着最后一段尾音，ResetDecoder 会把尾音直接截断。
+                // 因此从 Speaking 进入时不重置解码器；真正打断路径（AbortSpeaking /
+                // 服务端 abort / 唤醒词打断）已在切换状态前清空播放队列。
+                audio_service_.EnableVoiceProcessing(
+                    true, /*reset_decoder=*/previous_state != kDeviceStateSpeaking);
                 audio_service_.EnableWakeWordDetection(false);
             }
+            // 进入聆听后丢弃上一段播放期/唤醒期的预录（等唤醒词已停，避免清完又被补几帧），
+            // 防止下一轮打断时把旧音频补发出去。
+            audio_service_.ClearBargeInPreroll();
             if (need_start_listening && protocol_) {
                 protocol_->SendStartListening(listening_mode_);
             }
@@ -1169,13 +1219,17 @@ void Application::SetDeviceState(DeviceState state) {
                 audio_service_.SetSelfAecReference(true);
                 audio_service_.SetSelfAecDelayMs(kSelfAecDelayMs);
                 audio_service_.GetAudioProcessor()->SetEchoGate(false);
-                audio_service_.SetBargeInActive(false);
+                // 播放期即“打断窗口”。当前半双工模式下通信 AFE 已停、上行静音，
+                // OnOutput 的本地预录（上限 300ms）不会真正填数据；置位主要是让
+                // ClearBargeInPreroll/SetBargeInActive 的预录状态保持一致，若以后
+                // 恢复播放期通信 AFE 双讲，这里可直接生效。
+                audio_service_.SetBargeInActive(true);
                 barge_in_ready_at_us_ = esp_timer_get_time() + 1200000;
                 audio_service_.EnableVoiceProcessing(false);
                 audio_service_.EnableWakeWordDetection(true);
                 if (kBargeInByVad) {
                     g_barge_in_pending.store(false, std::memory_order_relaxed);
-                    g_barge_in_app = this;
+                    g_barge_in_app.store(this, std::memory_order_release);
                     audio_service_.SetBargeInVad(true, nullptr);
                 }
             } else {

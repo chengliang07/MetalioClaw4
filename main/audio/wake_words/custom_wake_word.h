@@ -32,6 +32,8 @@ public:
     void EncodeWakeWordData();
     bool GetWakeWordOpus(std::vector<uint8_t>& opus);
     const std::string& GetLastDetectedWakeWord() const { return last_detected_wake_word_; }
+    void SetBargeInVadCallback(std::function<void()> callback) override;
+    std::vector<std::vector<int16_t>> TakeBargeInPreroll() override;
 
 private:
     struct Command {
@@ -51,13 +53,17 @@ private:
     std::deque<Command> commands_;
  
     std::function<void(const std::string& wake_word)> wake_word_detected_callback_;
+    // 播放期打断：CustomWakeWord 没有 AEC/VAD 模型，只能把“唤醒词命中”当作
+    // 可用的本地打断信号；这里的回调由 AudioService 统一转成主事件。
+    std::function<void()> barge_in_vad_callback_;
+    std::atomic<bool> barge_in_vad_enabled_{false};
+    std::mutex barge_in_mutex_;
     AudioCodec* codec_ = nullptr;
     std::string last_detected_wake_word_;
     std::atomic<bool> running_ = false;
 
     TaskHandle_t wake_word_encode_task_ = nullptr;
-    StaticTask_t* wake_word_encode_task_buffer_ = nullptr;
-    StackType_t* wake_word_encode_task_stack_ = nullptr;
+    std::atomic<bool> encode_task_running_{false};
     std::deque<std::vector<int16_t>> wake_word_pcm_;
     std::deque<std::vector<uint8_t>> wake_word_opus_;
     std::mutex wake_word_mutex_;

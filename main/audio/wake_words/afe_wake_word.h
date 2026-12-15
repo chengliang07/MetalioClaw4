@@ -51,6 +51,7 @@ private:
     std::function<void(const std::string& wake_word)> wake_word_detected_callback_;
     std::function<void()> barge_in_vad_callback_;
     std::atomic<bool> barge_in_vad_enabled_{false};
+    std::mutex barge_in_mutex_;
     int speech_frames_ = 0;
     bool is_speaking_ = false;
     int barge_in_warmup_frames_ = 0;

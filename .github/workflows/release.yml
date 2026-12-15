@@ -21,7 +21,8 @@ jobs:
     name: Build and publish Metalio Claw4
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:release-v5.5
+      # Keep the IDF image + digest in sync with build.yml.
+      image: espressif/idf:release-v5.5@sha256:0c439ea923cd42700f9bbbe82542749d980712edb0ead0ea6db7eef35619b812
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,7 +47,7 @@ jobs:
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
-          idf.py -DBOARD_NAME=metalio-claw-4 -DBOARD_TYPE=metalio-claw-4 build
+          idf.py -DBOARD_NAME=metalio-claw-4 -DBOARD_TYPE=metalio-claw-4 -DPROJECT_VER="${{ steps.version.outputs.version }}" build
           idf.py merge-bin
           cp build/merged-binary.bin "${{ steps.version.outputs.artifact }}"
 

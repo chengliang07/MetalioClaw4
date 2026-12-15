@@ -99,7 +99,7 @@ public:
     void EncodeWakeWord();
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
     const std::string& GetLastWakeWord() const;
-    bool IsVoiceDetected() const { return voice_detected_; }
+    bool IsVoiceDetected() const { return voice_detected_.load(std::memory_order_relaxed); }
     bool IsIdle();
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsStarted() const {
@@ -117,7 +117,9 @@ public:
     void PrewarmWakeWordEngine();
     // 销毁唤醒词 AFE/引擎（回桌面用）。Enable(false) 只是软停，内部任务仍可能占 CPU。
     void ReleaseWakeWordEngine();
-    bool IsWakeWordEngineReady() const { return wake_word_initialized_; }
+    bool IsWakeWordEngineReady() const {
+        return wake_word_initialized_.load(std::memory_order_acquire);
+    }
     void EnableVoiceProcessing(bool enable, bool reset_decoder = true);
     void ReleaseVoiceProcessor();
     AudioProcessor* GetAudioProcessor() { return audio_processor_.get(); }
@@ -188,13 +190,13 @@ private:
     std::deque<uint32_t> timestamp_queue_;
     std::atomic<uint32_t> playback_generation_{0};
 
-    bool wake_word_initialized_ = false;
+    std::atomic<bool> wake_word_initialized_{false};
     bool wake_word_init_pending_ = false;
     // 初始化期间收到过“开启检测”请求：初始化完成后要自动补 Start
     bool wake_word_enable_requested_ = false;
     bool audio_processor_initialized_ = false;
     bool device_aec_enabled_ = false;  // 偏好；等语音处理器创建后再落到 AFE
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
     std::atomic<bool> barge_in_active_{false};
     std::atomic<bool> external_playback_{false};
     std::atomic<bool> voice_upload_muted_{false};
@@ -207,10 +209,13 @@ private:
     std::mutex preroll_mutex_;
     std::deque<std::vector<int16_t>> barge_in_preroll_;
     size_t barge_in_preroll_samples_ = 0;
-    bool preroll_flushed_ = false;
+    std::atomic<bool> preroll_flushed_{false};
     bool service_stopped_ = true;
     bool audio_input_need_warmup_ = false;
     std::mutex wake_word_mutex_;
+    // 保护 opus_decoder_ 的重建（SetDecodeSampleRate）、ResetState（ResetDecoder）
+    // 与 Decode（OpusCodecTask）互斥；仅在已持 audio_queue_mutex_ 时再取它（锁序固定）。
+    std::recursive_mutex decoder_mutex_;
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;
@@ -220,6 +225,9 @@ private:
     void AudioOutputTask();
     void OpusCodecTask();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
+    // 调用者必须持有 wake_word_mutex_：启动后台唤醒词初始化任务，完成后按
+    // wake_word_enable_requested_ 自动补 Start（Prewarm 与 Enable 共用）。
+    void StartWakeWordInitTask();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
 };

@@ -1,9 +1,11 @@
 #include "settings.h"
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
 
+#include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -26,6 +28,9 @@ QueueHandle_t s_write_queue = nullptr;
 StaticTask_t s_writer_tcb;
 StaticQueue_t s_write_queue_cb;
 StackType_t s_writer_stack[3072];
+// 已入队但尚未落盘（含正在执行）的写入数。写任务在 nvs_commit 之后减一，
+// Flush 等它归零，才能保证“队列空”时不是写任务刚取走 job、尚未落盘。
+std::atomic<uint32_t> s_inflight_writes{0};
 // 音量拖动 / 亮度滑动这类高频写很容易把队列刷满；32 槽足够覆盖一次手势。
 constexpr size_t kNvsWriteQueueDepth = 32;
 uint32_t s_write_queue_storage[kNvsWriteQueueDepth * sizeof(NvsWriteJob*) /
@@ -39,13 +44,22 @@ void NvsWriterTask(void* /*arg*/) {
             continue;
         }
         nvs_handle_t handle = 0;
-        if (nvs_open(job->ns.c_str(), NVS_READWRITE, &handle) == ESP_OK) {
+        esp_err_t err = nvs_open(job->ns.c_str(), NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
             job->fn(handle);
-            nvs_commit(handle);
+            err = nvs_commit(handle);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "nvs commit failed for %s: %s",
+                         job->ns.c_str(), esp_err_to_name(err));
+            }
             nvs_close(handle);
+        } else {
+            ESP_LOGE(TAG, "nvs_open failed for %s: %s",
+                     job->ns.c_str(), esp_err_to_name(err));
         }
         delete job;
         job = nullptr;
+        s_inflight_writes.fetch_sub(1, std::memory_order_release);
     }
 }
 
@@ -72,23 +86,28 @@ QueueHandle_t GetWriteQueue() {
     return s_write_queue;
 }
 
-void Settings::EnqueueWrite(
+bool Settings::EnqueueWrite(
     const std::string& ns,
     const std::function<void(nvs_handle_t)>& fn) {
     QueueHandle_t queue = GetWriteQueue();
     if (queue == nullptr) {
         ESP_LOGE(TAG, "nvs writer unavailable, drop write for %s",
                  ns.c_str());
-        return;
+        return false;
     }
     auto* job = new NvsWriteJob{ns, fn};
+    // 先计数再入队：Flush 读到 inflight==0 时，所有已入队写入都已落盘。
+    s_inflight_writes.fetch_add(1, std::memory_order_acq_rel);
     // 只等最多 20ms（约一帧）：正常情况立刻入队；真赶上队列满时宁可让
     // 调用方卡一帧，也不静默丢写（音量/亮度拖动刷满队列时会丢设置）。
     if (xQueueSend(queue, &job, pdMS_TO_TICKS(20)) != pdTRUE) {
+        s_inflight_writes.fetch_sub(1, std::memory_order_acq_rel);
         ESP_LOGE(TAG, "nvs write queue full after 20ms, drop write for %s",
                  ns.c_str());
         delete job;
+        return false;
     }
+    return true;
 }
 
 bool Settings::Flush(uint32_t timeout_ms) {
@@ -96,14 +115,18 @@ bool Settings::Flush(uint32_t timeout_ms) {
     if (queue == nullptr) {
         return false;
     }
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
-    while (uxQueueMessagesWaiting(queue) > 0) {
-        if (xTaskGetTickCount() > deadline) {
-            ESP_LOGW(TAG, "nvs write flush timed out, %u left",
-                     static_cast<unsigned>(uxQueueMessagesWaiting(queue)));
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
+    while (s_inflight_writes.load(std::memory_order_acquire) > 0 ||
+           uxQueueMessagesWaiting(queue) > 0) {
+        if (static_cast<TickType_t>(xTaskGetTickCount() - start) >= timeout_ticks) {
+            ESP_LOGW(TAG, "nvs write flush timed out, %u queued, %u in flight",
+                     static_cast<unsigned>(uxQueueMessagesWaiting(queue)),
+                     static_cast<unsigned>(
+                         s_inflight_writes.load(std::memory_order_acquire)));
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
     return true;
 }

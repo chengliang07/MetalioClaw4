@@ -7,10 +7,6 @@
 #include <esp_timer.h>
 #include <opus_encoder.h>
 #include <cmath>
-#include "application.h"
-
-extern std::atomic<Application*> g_barge_in_app;
-extern std::atomic<bool> g_barge_in_pending;
 #include <memory>
 #include <sstream>
 #include <cstring>
@@ -161,8 +157,13 @@ void AfeWakeWord::OnWakeWordDetected(std::function<void(const std::string& wake_
 }
 
 void AfeWakeWord::SetBargeInVadCallback(std::function<void()> callback) {
-    barge_in_vad_callback_ = std::move(callback);
-    barge_in_vad_enabled_.store(callback != nullptr, std::memory_order_relaxed);
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(barge_in_mutex_);
+        barge_in_vad_callback_ = std::move(callback);
+        enabled = (barge_in_vad_callback_ != nullptr);
+    }
+    barge_in_vad_enabled_.store(enabled, std::memory_order_relaxed);
 }
 
 std::vector<std::vector<int16_t>> AfeWakeWord::TakeBargeInPreroll() {
@@ -285,11 +286,15 @@ void AfeWakeWord::AudioDetectionTask() {
                 }
                 if (!is_speaking_ && speech_frames_ >= 2) {
                     is_speaking_ = true;
-                    Application* app = g_barge_in_app.load(std::memory_order_acquire);
-                    if (app != nullptr) {
-                        g_barge_in_pending.store(true, std::memory_order_relaxed);
-                        xEventGroupSetBits(app->GetEventGroup(),
-                                           MAIN_EVENT_BARGE_IN);
+                    // 统一通过 AudioService 注册的回调通知上层（默认会置
+                    // MAIN_EVENT_BARGE_IN，避免直接依赖 Application 的全局变量）。
+                    std::function<void()> barge_in_cb;
+                    {
+                        std::lock_guard<std::mutex> lock(barge_in_mutex_);
+                        barge_in_cb = barge_in_vad_callback_;
+                    }
+                    if (barge_in_cb) {
+                        barge_in_cb();
                     }
                 }
             } else {
