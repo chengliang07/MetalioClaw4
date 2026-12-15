@@ -1254,7 +1254,10 @@ void PostVoiceAsr(VoiceAsrResult* result) {
                                   I18n::T("条计划"));
                     SetStatus(buf);
                 } else {
-                    SetStatus(resolved->text.c_str());
+                    // 识别/拆条没拿到内容：给明确提示，绝不把 [] 这类原始内容显示给学生
+                    ESP_LOGW(TAG, "ingest returned no tasks");
+                    SetStatus(I18n::T("没听清，再说一次计划"));
+                    StartFetch();
                 }
             },
             result) != LV_RESULT_OK) {

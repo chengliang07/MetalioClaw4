@@ -27,6 +27,8 @@ bool NetworkReady() {
     return esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0;
 }
 
+bool s_warm_once_running = false;
+
 void WarmupTask(void* /*arg*/) {
     // 等联网（最多 90 秒）
     for (int i = 0; i < 180 && !NetworkReady(); ++i) {
@@ -71,6 +73,44 @@ void WarmupTask(void* /*arg*/) {
 }
 
 }  // namespace
+
+void DeviceWarmup::WarmOnce() {
+    // 已经在跑就不重复
+    if (s_warm_once_running) {
+        return;
+    }
+    if (!NetworkReady()) {
+        return;
+    }
+    s_warm_once_running = true;
+    if (xTaskCreate(
+            [](void* /*arg*/) {
+                const std::string today = PlanClient::Today();
+                {
+                    std::vector<CheckinTask> tasks;
+                    CheckinPeriod period;
+                    std::string error;
+                    CheckinClient::Fetch(today, tasks, period, error);
+                }
+                {
+                    std::vector<PlanTask> tasks;
+                    std::string error;
+                    PlanClient::Fetch("day", today, tasks, error);
+                }
+                {
+                    std::vector<MathTask> tasks;
+                    std::string error;
+                    MathClient::Fetch(today, tasks, error);
+                }
+                ESP_LOGI(TAG, "warm once done");
+                s_warm_once_running = false;
+                vTaskDelete(nullptr);
+            },
+            "warm_once", 8192, nullptr, 2, nullptr) != pdPASS) {
+        s_warm_once_running = false;
+        ESP_LOGW(TAG, "warm once task create failed");
+    }
+}
 
 void DeviceWarmup::Start() {
     if (xTaskCreate(WarmupTask, "dev_warmup", 8192, nullptr, 2, nullptr) !=
