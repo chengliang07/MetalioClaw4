@@ -157,7 +157,11 @@ PetState s_state;
 bool s_has_state = false;
 // 最近一次加载失败：保留缓存画面，点宠物作为重试入口（仅 LVGL 线程访问）。
 bool s_load_failed = false;
-// 网络未就绪/失败时自动重试（最多 2 次，间隔 3s），避免开机后立刻进页只看到一次"网络异常"。
+// 网络未就绪/失败时的自动重试：开机阶段 WiFi 连接约需十几秒（最长 60s），
+// 预算要覆盖这段等待（20 次 × 3s ≈ 60s），避免开机默认进一丢页时停在
+// "网络异常，点我重试"；未绑定/未授权这类账号错误不自动重试。
+constexpr int kMaxLoadAutoRetries = 20;
+constexpr uint32_t kLoadRetryIntervalMs = 3000;
 int s_load_retry_count = 0;
 uint32_t s_load_retry_at_ms = 0;
 std::string s_stage;
@@ -835,19 +839,26 @@ void OnVoiceTick(lv_timer_t* /*timer*/) {
         s_busy.store(false, std::memory_order_release);
         // 超时兜底：保留已有缓存画面，给出可重试的提示（点宠物重试）。
         s_load_failed = true;
+        if (s_load_retry_count < kMaxLoadAutoRetries &&
+            s_load_retry_at_ms == 0) {
+            s_load_retry_at_ms = lv_tick_get() + kLoadRetryIntervalMs;
+        }
         if (s_screen_active.load(std::memory_order_relaxed)) {
             SetStatus(I18n::T("网络异常，点我重试"));
         }
     }
     // 有声音在放就说明会话还活着（比如工具调用期间状态会短暂回 Idle）。
-    // 网络异常自动重试：最多 2 次、间隔 3 秒（用户仍可点气泡手动重试）。
+    // 网络异常自动重试：最多 20 次、间隔 3 秒（用户仍可点气泡手动重试并重置预算）。
     if (s_load_failed && !s_busy.load(std::memory_order_relaxed) &&
         s_screen_active.load(std::memory_order_relaxed) &&
-        s_load_retry_count < 2 && s_load_retry_at_ms != 0 &&
+        s_load_retry_count < kMaxLoadAutoRetries &&
+        s_load_retry_at_ms != 0 &&
         static_cast<int32_t>(lv_tick_get() - s_load_retry_at_ms) >= 0) {
         s_load_retry_count++;
-        s_load_retry_at_ms = lv_tick_get() + 3000;
-        ESP_LOGI(TAG, "auto retry pet load (%d/2)", s_load_retry_count);
+        s_load_retry_at_ms = lv_tick_get() + kLoadRetryIntervalMs;
+        SetStatus(I18n::T("正在加载…"));
+        ESP_LOGI(TAG, "auto retry pet load (%d/%d)", s_load_retry_count,
+                 kMaxLoadAutoRetries);
         StartWorker(RequestKind::Load);
     }
     if (!Application::GetInstance().GetAudioService().IsIdle()) {
@@ -1823,19 +1834,24 @@ void PostRequestResult(RequestResult* result) {
                 s_busy.store(false, std::memory_order_release);
                 if (!resolved->success) {
                     if (resolved->kind == RequestKind::Load) {
-                        if (s_load_retry_count < 2) {
-                            s_load_retry_at_ms = lv_tick_get() + 3000;
-                        }
-                        // 失败保留缓存状态，只提示并提供"点我重试"入口。
+                        // 失败保留缓存状态；账号类错误不自动重试，网络类错误在预算内
+                        // 自动重试并显示“正在加载…”，预算耗尽才提示“点我重试”。
                         s_load_failed = true;
-                        // 设备未绑定/未授权不是网络抖动，保留明确原因，
-                        // 避免被"网络异常"误导（重试入口仍然可用）。
-                        if (resolved->error.find("未绑定") !=
+                        const bool account_issue =
+                            resolved->error.find("未绑定") !=
                                 std::string::npos ||
                             resolved->error.find("未授权") !=
-                                std::string::npos) {
+                                std::string::npos;
+                        if (account_issue) {
+                            s_load_retry_count = kMaxLoadAutoRetries;
+                            s_load_retry_at_ms = 0;
                             SetStatus(ErrorText(*resolved));
+                        } else if (s_load_retry_count < kMaxLoadAutoRetries) {
+                            s_load_retry_at_ms =
+                                lv_tick_get() + kLoadRetryIntervalMs;
+                            SetStatus(I18n::T("正在加载…"));
                         } else {
+                            s_load_retry_at_ms = 0;
                             SetStatus(I18n::T("网络异常，点我重试"));
                         }
                         ESP_LOGW(TAG, "pet load failed: %s",
@@ -1880,6 +1896,9 @@ void StartWorker(RequestKind kind) {
         s_busy.store(false, std::memory_order_release);
         s_load_failed = true;
         delete context;
+        if (s_load_retry_count < kMaxLoadAutoRetries) {
+            s_load_retry_at_ms = lv_tick_get() + kLoadRetryIntervalMs;
+        }
         SetStatus(I18n::T("宠物请求启动失败，点我重试"));
     }
 }
@@ -1923,6 +1942,8 @@ void OnBubbleClicked(lv_event_t* /*event*/) {
         return;
     }
     s_load_failed = false;
+    s_load_retry_count = 0;
+    s_load_retry_at_ms = 0;
     s_last_active_ms = lv_tick_get();
     SetStatus(I18n::T("正在刷新…"));
     StartWorker(RequestKind::Load);
