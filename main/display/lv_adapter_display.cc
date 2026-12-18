@@ -169,6 +169,7 @@ void LVAdapterDisplay::SetupUI() {
     lv_timer_t* timer = lv_timer_create(
         [](lv_timer_t* t) {
             lv_obj_t* old_scr = lv_screen_active();
+            bool ui_ready = false;
 
             if (esp_lv_adapter_lock(-1) == ESP_OK) {
                 lv_obj_t* home_scr = HomeScreen::Create();
@@ -176,7 +177,15 @@ void LVAdapterDisplay::SetupUI() {
                 if (old_scr != NULL && old_scr != home_scr) {
                     lv_obj_delete(old_scr);
                 }
+                ui_ready = true;
                 esp_lv_adapter_unlock();
+            }
+
+            // 开机默认进入「我的一丢」页（首页仍保留为返回页）；若希望以后恢复
+            // 开机停在九宫格首页，只需删掉下面这一行。
+            if (ui_ready) {
+                ESP_LOGI(TAG, "boot: opening pet screen by default");
+                HomeScreen::RequestOpenModuleById("pet");
             }
 
             lv_timer_delete(t);

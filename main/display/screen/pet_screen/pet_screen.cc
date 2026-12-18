@@ -1934,6 +1934,7 @@ void ReturnHome() {
     s_screen_active.store(false, std::memory_order_release);
     StopIdleTimer();
 
+    HomeScreen::ClearCurrentModuleId();
     lv_obj_t* old_screen = lv_screen_active();
     lv_obj_t* target = s_return_screen;
     s_return_screen = nullptr;

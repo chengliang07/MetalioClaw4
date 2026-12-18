@@ -2848,6 +2848,11 @@ void HomeScreen::RequestOpenPetFromCurrentScreen() {
     }
 }
 
+void HomeScreen::ClearCurrentModuleId() {
+    s_prev_module_id.clear();
+    s_current_module_id.clear();
+}
+
 void HomeScreen::RequestOpenChat() {
     if (lv_async_call(OpenChatAsync, nullptr) != LV_RESULT_OK) {
         ESP_LOGW(TAG_HOME, "open chat request dropped");

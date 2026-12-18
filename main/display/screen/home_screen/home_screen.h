@@ -22,6 +22,8 @@ public:
     static void RequestOpenEnglishFromCurrentScreen();
     static void RequestOpenOralFromCurrentScreen();
     static void RequestOpenPetFromCurrentScreen();
+    // 子页面返回首页后清掉"当前模块"记录，保证语音打开模块/首页图标逻辑正常。
+    static void ClearCurrentModuleId();
     // 开机就绪后自动进入一丢学伴（等价于点击首页图标）。
     static void RequestOpenChat();
     // 软件关机（UI / 空闲策略共用）。
